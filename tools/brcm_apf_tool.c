@@ -53,7 +53,12 @@ static bool check_driver_is_wl(const char *ifname) {
     struct ifreq ifr = {
         .ifr_data = (caddr_t)&drvinfo,
     };
-    strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+    if (strlen(ifname) >= sizeof(ifr.ifr_name)) {
+        fprintf(stderr, "check_driver: interface name '%s' too long\n", ifname);
+        close(fd);
+        return false;
+    }
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
 
     if (ioctl(fd, SIOCETHTOOL, &ifr) < 0) {
         // This can fail on some virtual interfaces, which is okay.
