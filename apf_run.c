@@ -171,7 +171,8 @@ uint32_t get_counter_value(uint32_t apf_version, const uint8_t* data, int data_l
         return 0;
     }
     int big_endian = 1;
-    if (apf_version >= 6000 && data[data_len - 4] == 0x78 && data[data_len - 1] == 0x12) {
+    if (apf_version >= 6000 && data[data_len - 4] == 0x78 && data[data_len - 3] == 0x56
+            && data[data_len - 2] == 0x34 && data[data_len - 1] == 0x12) {
         big_endian = 0;
     }
     uint32_t value = 0;
