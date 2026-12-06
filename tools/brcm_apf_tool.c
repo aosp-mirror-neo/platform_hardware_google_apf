@@ -193,7 +193,10 @@ int main(int argc, char **argv) {
 
         nl_socket_modify_cb(sock, NL_CB_VALID, NL_CB_CUSTOM, parse_caps_reply, NULL);
         ret = nl_send_auto(sock, msg);
-        nl_recvmsgs_default(sock);
+        if (ret >= 0) ret = nl_recvmsgs_default(sock);
+        if (ret < 0) {
+            fprintf(stderr, "Failed to query APF capabilities: %s\n", nl_geterror(ret));
+        }
 
     } else if (strcmp(command, "set") == 0) {
         if (argc < 4) {
@@ -220,8 +223,8 @@ int main(int argc, char **argv) {
         nla_put(msg, APF_ATTRIBUTE_PROGRAM, prog_len, prog_bytes);
         nla_nest_end(msg, vendor_data);
 
-        // nl_send_auto_complete handles the ACK/NACK reply from the kernel
-        ret = nl_send_auto_complete(sock, msg);
+        ret = nl_send_auto(sock, msg);
+        if (ret >= 0) ret = nl_wait_for_ack(sock);
         if (ret < 0) {
             fprintf(stderr, "Failed to set program, error: %s\n", nl_geterror(ret));
         } else {
@@ -236,7 +239,10 @@ int main(int argc, char **argv) {
 
         nl_socket_modify_cb(sock, NL_CB_VALID, NL_CB_CUSTOM, parse_read_data_reply, NULL);
         ret = nl_send_auto(sock, msg);
-        nl_recvmsgs_default(sock);
+        if (ret >= 0) ret = nl_recvmsgs_default(sock);
+        if (ret < 0) {
+            fprintf(stderr, "Failed to read APF data: %s\n", nl_geterror(ret));
+        }
 
     } else {
         fprintf(stderr, "Error: Unknown command '%s'\n", command);
