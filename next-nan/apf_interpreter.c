@@ -601,6 +601,37 @@ typedef union {
  */
 #define JTLVMATCH_EXT_OPCODE 61
 
+/* next-nan only: next/ treats 62 as an unknown extended opcode.
+ * Matches a Wi-Fi Aware (NAN) Service Descriptor Attribute (SDA) payload at
+ * packet[R0 .. R0 + R1) against one local service (see next-nan/apf_sda.h).
+ * Typically follows JTLVMATCH (config=0x06, type=0x03).
+ *
+ * R=0 (jnansdane): jump if ignored (no match, SRF-excluded, or malformed SDA).
+ * R=1 (jnansdaeq): jump if matched (Publish, Subscribe, or Follow-up to pass).
+ * R0 (SDA offset) and R1 (SDA length) are unchanged ('add r0, r1' advances).
+ * Truncated immediates, invalid config, NULL packet, or out-of-bounds
+ * [R0, R0 + R1) abort with EXCEPTION (fail-open PASS).
+ *
+ * imm1:     Extended opcode 62 (1/2/4 B per len_field).
+ * imm2:     Jump offset (same width as imm1; 4 B supports backward jumps).
+ * imm3(u8): SDA config bitmask (APF_SDA_CONFIG_* below; reserved bits/roles -> EXCEPTION):
+ *   Bit:    7     6     5     4     3     2     1     0
+ *        +-----------------------+-----+-----+-----------+
+ *        |    Reserved (=0)      | SRF | Sol | Role(0-1) |
+ *        +-----------------------+-----+-----+-----------+
+ * imm4(6B): Expected Service ID (skipped if SDA Service Control bit 7 is set).
+ * imm5(u8): Local Subscriber instance ID (0 = wildcard; Publish replies only).
+ * imm6(u8): 6B local device NMI at RAM offset 3 + 2 * imm6 (assumes 3-byte
+ *           'datajmp u16', like JBSPTRMATCH; used only if SRF is enabled).
+ * e.g. "jnansdaeq r0, r1, label, config=0x09, srv_id=68531c277dcf, inst=7, nmi=@0[021122334455]"
+ */
+#define JNANSDAMATCH_EXT_OPCODE 62
+// Config flags for imm3 of JNANSDAMATCH (OR one ROLE with optional flags):
+#define APF_SDA_CONFIG_ROLE_PUBLISH   0x00u  // Local Publisher (Follow-up; Subscribe if SOLICITED)
+#define APF_SDA_CONFIG_ROLE_SUBSCRIBE 0x01u  // Local Subscriber (Publish w/ imm5, Follow-up)
+#define APF_SDA_CONFIG_SOLICITED      0x04u  // Publisher-only: set for solicited/ranging/P2P USD
+#define APF_SDA_CONFIG_SRF_ENABLE     0x08u  // Filter by SDA SRF using device NMI at imm6
+
 /* APFv8: Register <-> memory-slot ALU operations across all 16 temporary slots m[0..15].
  * Each operation occupies a 16-opcode block: imm = BASE + slot (slot in 0..15).
  * R selects the register operand (R0 or R1) and preserves the other register.
@@ -894,6 +925,7 @@ static int csum_and_return_dscp(u8* const pkt,
 }
 // End include of apf_checksum.h
 #include "apf_tlv.h"
+#include "apf_sda.h"
 
 #define APF_VERSION 20261204
 
@@ -1831,6 +1863,22 @@ static int do_apf_run(apf_context *ctx, struct apf_state *state) {
                 if ((rst == match) == reg_num) ctx->pc += jump_offs;
                 break;
               }
+              case JNANSDAMATCH_EXT_OPCODE: {  // 62
+                const u32 jump_offs = decode_imm(ctx, imm_len);  // at worst 8 B past prog_len
+                const u8 config = DECODE_U8();                   // at worst 9 B past prog_len
+                const u8* const srv_id = ctx->program + ctx->pc;
+                ctx->pc += 6;                                    // at worst 15 B past prog_len
+                const u8 local_inst_id = DECODE_U8();            // at worst 16 B past prog_len
+                const u8 nmi_ptr = DECODE_U8();                  // at worst 17 B past prog_len
+                if (ctx->pc > ctx->program_len) return EXCEPTION;
+                // Local NMI is at RAM offset 3 + 2 * nmi_ptr (max end 519 < 1024 B min RAM).
+                const nan_sda_result rst = apf_internal_match_nan_sda(
+                        ctx->packet, ctx->packet_len, ctx->R[0], ctx->R[1], srv_id, config,
+                        local_inst_id, ctx->program + 3 + 2 * nmi_ptr);
+                if (rst < nan_sda_ignore) return EXCEPTION;
+                if ((rst > nan_sda_ignore) == reg_num) ctx->pc += jump_offs;
+                break;
+              }
               default:  // Unknown extended opcode
                 return EXCEPTION;  // Bail out
             }
@@ -1933,7 +1981,7 @@ static int apf_run_program(struct apf_state *state, const u8 *const packet, cons
     // APFv6 interpreter requires program & ram_len to be 4 byte aligned.
     if (3 & (uintptr_t)state->ram) return EXCEPTION;
     if (3 & state->ram_size) return EXCEPTION;
-    if (state->ram_size < 1024) return EXCEPTION; // due to JBSPTR
+    if (state->ram_size < 1024) return EXCEPTION; // due to JBSPTRMATCH and JNANSDAMATCH
 
     // We rely on ram_len + 65536 not overflowing, so require ram_len < 2GiB
     // Similarly LDDW/STDW have special meaning for negative ram offsets.

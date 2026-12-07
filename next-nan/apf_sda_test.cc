@@ -15,10 +15,11 @@
  */
 
 #include <stdint.h>
+#include <vector>
 #include <gtest/gtest.h>
 
 #include "apf_interpreter.h"
-#include "apf_defs.h"
+#include "test_program.h"
 #include "apf_sda.h"
 #include "test_nan_frames.h"
 
@@ -1876,6 +1877,350 @@ TEST(ApfSdaTest, CapturedSdfFramesWithNonFirstSdaAndAllBloomIndices) {
                                          0x0c /* Solicited Publisher + SRF enable */,
                                          1, kLocalNmi),
               nan_sda_subscribe);
+}
+
+// --- JNANSDAMATCH opcode tests (run via apf_run_packet() while apf_run_mgmt() is a stub) ---
+
+static const uint8_t kZeroNmi[6] = {};
+static const uint8_t kServiceIdA4[6] = {0xa4, 0x97, 0x75, 0x64, 0xdf, 0xaa};
+static const uint8_t kServiceIdB4[6] = {0xb4, 0x26, 0x6b, 0xab, 0x05, 0x07};
+static const uint8_t kServiceId93[6] = {0x93, 0x7e, 0x8d, 0x5f, 0xbb, 0x48};
+
+struct LocalService {
+    uint8_t config;
+    const uint8_t* srv_id;
+    uint8_t inst;
+    const uint8_t* nmi;
+};
+
+static LocalService MakeService(uint8_t base_cfg, const uint8_t* srv_id, uint8_t inst = 0,
+                                const uint8_t* nmi = nullptr) {
+    const uint8_t srf = nmi ? APF_SDA_CONFIG_SRF_ENABLE : 0;
+    return {static_cast<uint8_t>(base_cfg | srf), srv_id, inst, nmi};
+}
+
+static LocalService Subscribe(const uint8_t* id, uint8_t inst, const uint8_t* nmi = nullptr) {
+    return MakeService(APF_SDA_CONFIG_ROLE_SUBSCRIBE, id, inst, nmi);
+}
+static LocalService UnsolPublish(const uint8_t* id, const uint8_t* nmi = nullptr) {
+    return MakeService(APF_SDA_CONFIG_ROLE_PUBLISH, id, 0, nmi);
+}
+static LocalService SolPublish(const uint8_t* id, const uint8_t* nmi = nullptr) {
+    return MakeService(APF_SDA_CONFIG_ROLE_PUBLISH | APF_SDA_CONFIG_SOLICITED, id, 0, nmi);
+}
+
+// Real filters share one device NMI (de->nmi); per-service slots let tests vary NMIs.
+static std::vector<uint8_t> FilterProgram(const std::vector<LocalService>& services,
+                                          bool pass_proxy_meta = true) {
+    std::vector<uint8_t> nmis;
+    for (const LocalService& s : services) {
+        const uint8_t* const n = s.nmi ? s.nmi : kZeroNmi;
+        nmis.insert(nmis.end(), n, n + 6);
+    }
+    Program p;
+    p.Data(nmis).Li(0, 30).Ldm(1, kPacketSizeSlot).Stm(1, 1);
+    if (pass_proxy_meta) p.JtlvEq(kNanFormat, 0x33, "pass");
+    p.Label("loop").JtlvNe(kNanFormat, 0x03, "done");
+    for (size_t i = 0; i < services.size(); i++) {
+        p.JnansdaEq(services[i].config, services[i].srv_id, services[i].inst,
+                    static_cast<uint8_t>(3 * i), "pass");
+    }
+    return p.Add(0).Ldm(1, 1).Jmp("loop")
+            .Label("done").Drop(kFellThrough)
+            .Label("pass").Drop(kJumped).Build();
+}
+
+static std::vector<uint8_t> NanSdf(const std::vector<uint8_t>& attrs) {
+    std::vector<uint8_t> frame = {
+        0xd0, 0x00, 0x00, 0x00, 0x51, 0x6f, 0x9a, 0x01, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0xb1, 0x50, 0x6f, 0x9a, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x09, 0x50, 0x6f, 0x9a, 0x13,
+    };
+    frame.insert(frame.end(), attrs.begin(), attrs.end());
+    return frame;
+}
+
+// Publish @33, Subscribe (kServiceIdB4) @45, Follow-up @57; total 66 B.
+static const std::vector<uint8_t> kThreeSdas = NanSdf({
+    0x03, 0x09, 0x00, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 3, 0, 0x00,
+    0x03, 0x09, 0x00, 0xb4, 0x26, 0x6b, 0xab, 0x05, 0x07, 2, 0, 0x01,
+    0x03, 0x09, 0x00, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 1, 0, 0x02,
+});
+
+// Unrelated Subscribe @33, then Subscribe @45 with Include MAC SRF listing kLocalNmi.
+static const std::vector<uint8_t> kSecondSdaIncludeMacSrf = NanSdf({
+    0x03, 0x09, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 1, 0, 0x01,
+    0x03, 0x11, 0x00, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 5, 0, 0x09,
+    0x07, 0x02, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+});
+
+static Seen RunJnansda(const std::vector<uint8_t>& pkt, uint32_t r0, uint32_t r1, int r,
+                       const LocalService& s) {
+    const uint8_t* const nmi = s.nmi ? s.nmi : kZeroNmi;
+    return RunAndReadBack(Program()
+            .Data(std::vector<uint8_t>(nmi, nmi + 6))
+            .Li(0, static_cast<int32_t>(r0)).Li(1, static_cast<int32_t>(r1))
+            .Jnansda(r, s.config, s.srv_id, s.inst, 0, "jumped")
+            .Stdw(0, kR0).Stdw(1, kR1).Drop(kFellThrough)
+            .Label("jumped").Stdw(0, kR0).Stdw(1, kR1).Drop(kJumped)
+            .Build(), pkt);
+}
+
+TEST(ApfSdaOpcodeTest, FilterComposition) {
+    auto expect_pass = [](const std::vector<uint8_t>& pkt, const std::vector<LocalService>& svcs,
+                          bool pass, bool pass_pm = true) {
+        EXPECT_EQ(Path(FilterProgram(svcs, pass_pm), pkt), pass ? kJumped : kFellThrough);
+    };
+    const auto pub158 = Frame(kCapturedPublishSdaOffset158Pkt);
+    const auto pub146 = Frame(kCapturedPublishSdaOffset146Pkt);
+    const auto sub_mf = Frame(kCapturedActiveSubscribeMfPkt);
+    const auto pub_vs = Frame(kCapturedUnsolicitedPublishPkt);
+    const auto sub_bf = Frame(kCapturedSubscribeBfIdx0Pkt);
+    const uint8_t excluded_nmi[6] = {0x02, 0x02, 0xfc, 0x67, 0x76, 0xa7};
+
+    // Captured frames: non-first SDAs, Matching Filter, and Exclude Bloom filter SRF.
+    expect_pass(pub158, {Subscribe(kServiceIdA4, 1)}, true);
+    expect_pass(pub158, {UnsolPublish(kServiceIdA4)}, false);
+    expect_pass(pub146, {Subscribe(kServiceIdA4, 1)}, true);
+    expect_pass(sub_mf, {SolPublish(kServiceIdB4)}, true);
+    expect_pass(sub_mf, {UnsolPublish(kServiceIdB4)}, false);
+    expect_pass(pub_vs, {Subscribe(kServiceId93, 5)}, true);
+    expect_pass(sub_bf, {SolPublish(kServiceIdA4, excluded_nmi)}, false);
+    expect_pass(sub_bf, {SolPublish(kServiceIdA4, kLocalNmi)}, true);
+    expect_pass(sub_bf, {SolPublish(kServiceIdA4)}, true);
+
+    // Truncated SDA and overrun preceding attribute both drop cleanly.
+    expect_pass(std::vector<uint8_t>(pub158.begin(), pub158.begin() + 160),
+                {Subscribe(kServiceIdA4, 1)}, false);
+    std::vector<uint8_t> overrun = pub158;
+    overrun[102] = 0xff;
+    expect_pass(overrun, {Subscribe(kServiceIdA4, 1)}, false);
+
+    // Multi-SDA, two local services, and second-SDA MAC SRF.
+    expect_pass(kThreeSdas, {SolPublish(kServiceIdA4), SolPublish(kServiceIdB4)}, true);
+    expect_pass(kThreeSdas, {SolPublish(kServiceIdA4)}, false);
+    expect_pass(kSecondSdaIncludeMacSrf, {SolPublish(kTargetServiceId, kLocalNmi)}, true);
+    expect_pass(kSecondSdaIncludeMacSrf, {SolPublish(kTargetServiceId, kOtherNmi)}, false);
+
+    // Malformed first SDA is skipped and a following matching Publish passes; Proxy Meta policy.
+    const std::vector<uint8_t> short_then_good = NanSdf({
+        0x03, 0x08, 0x00, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 1, 0,
+        0x03, 0x09, 0x00, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 2, 0, 0x00,
+    });
+    expect_pass(short_then_good, {Subscribe(kTargetServiceId, 0)}, true);
+
+    const std::vector<uint8_t> randomized = NanSdf({
+        0x03, 0x09, 0x00, 0, 0, 0, 0, 0, 0, 1, 0, 0x80,
+    });
+    expect_pass(randomized, {Subscribe(kServiceIdA4, 0)}, true);
+
+    const std::vector<uint8_t> proxy_meta = NanSdf({
+        0x33, 0x06, 0x00, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+    });
+    expect_pass(proxy_meta, {Subscribe(kTargetServiceId, 0)}, false, /*pass_pm=*/false);
+    expect_pass(proxy_meta, {Subscribe(kTargetServiceId, 0)}, true, /*pass_pm=*/true);
+}
+
+TEST(ApfSdaOpcodeTest, JumpSensesAndRegisters) {
+    const struct {
+        uint32_t r0;
+        uint32_t r1;
+        LocalService svc;
+        nan_sda_result result;
+    } cases[] = {
+        {33, 9, Subscribe(kTargetServiceId, 0), nan_sda_publish},
+        {45, 9, SolPublish(kServiceIdB4), nan_sda_subscribe},
+        {57, 9, Subscribe(kTargetServiceId, 0), nan_sda_follow_up},
+        {45, 9, Subscribe(kTargetServiceId, 0), nan_sda_ignore},
+    };
+    const uint32_t len = static_cast<uint32_t>(kThreeSdas.size());
+    for (const auto& c : cases) {
+        EXPECT_EQ(apf_internal_match_nan_sda(kThreeSdas.data(), len, c.r0, c.r1, c.svc.srv_id,
+                                             c.svc.config, c.svc.inst, kZeroNmi),
+                  c.result);
+        for (const int r : {0, 1}) {
+            const Seen s = RunJnansda(kThreeSdas, c.r0, c.r1, r, c.svc);
+            EXPECT_EQ(s.jumped, (c.result > nan_sda_ignore) == (r == 1));
+            EXPECT_EQ(s.r0, c.r0);
+            EXPECT_EQ(s.r1, c.r1);
+        }
+    }
+
+    // Out-of-bounds [R0, R0 + R1) (nan_sda_truncated) aborts with EXCEPTION (fail-open PASS).
+    const struct {
+        uint32_t r0;
+        uint32_t r1;
+    } oob_cases[] = {
+        {60, 9},
+        {57, 10},
+        {0xFFFFFFFFu, 1},
+    };
+    for (const auto& c : oob_cases) {
+        EXPECT_EQ(apf_internal_match_nan_sda(kThreeSdas.data(), len, c.r0, c.r1, kTargetServiceId,
+                                             APF_SDA_CONFIG_ROLE_SUBSCRIBE, 0, kZeroNmi),
+                  nan_sda_truncated);
+        for (const int r : {0, 1}) {
+            const std::vector<uint8_t> prog = Program()
+                    .Data0().Li(0, static_cast<int32_t>(c.r0)).Li(1, static_cast<int32_t>(c.r1))
+                    .Jnansda(r, APF_SDA_CONFIG_ROLE_SUBSCRIBE, kTargetServiceId, 0, 0, "j")
+                    .Drop(kFellThrough).Label("j").Drop(kJumped).Build();
+            ExpectAbort(prog, kThreeSdas);
+        }
+    }
+}
+
+TEST(ApfSdaOpcodeTest, SolicitedPublishInstanceId) {
+    // Solicited Publish @33 (9 B) with req_instance_id = 7 exercises local_inst_id (imm5).
+    const std::vector<uint8_t> solicited_pub = NanSdf({
+        0x03, 0x09, 0x00, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 3, 7, 0x00,
+    });
+    const struct {
+        uint8_t local_inst_id;
+        bool expect_match;
+    } cases[] = {
+        {7, true},   // exact match
+        {0, true},   // wildcard matches any requestor
+        {8, false},  // non-zero mismatch
+    };
+    for (const auto& c : cases) {
+        const LocalService svc = Subscribe(kTargetServiceId, c.local_inst_id);
+        for (const int r : {0, 1}) {
+            const Seen s = RunJnansda(solicited_pub, 33, 9, r, svc);
+            EXPECT_EQ(s.jumped, c.expect_match == (r == 1))
+                    << "inst=" << +c.local_inst_id << " r=" << r;
+            EXPECT_EQ(s.r0, 33u);
+            EXPECT_EQ(s.r1, 9u);
+        }
+        EXPECT_EQ(Path(FilterProgram({svc}), solicited_pub),
+                  c.expect_match ? kJumped : kFellThrough)
+                << "inst=" << +c.local_inst_id;
+    }
+}
+
+TEST(ApfSdaOpcodeTest, ReservedConfigAborts) {
+    for (const uint8_t cfg : {0x10, 0x20, 0x40, 0x80, 0x02, 0x03}) {
+        for (const uint32_t r0 : {33u, 0xFFFFFFFFu}) {
+            for (const int r : {0, 1}) {
+                const std::vector<uint8_t> prog = Program()
+                        .Data0().Li(0, static_cast<int32_t>(r0)).Li(1, 9)
+                        .Jnansda(r, cfg, kTargetServiceId, 0, 0, "j")
+                        .Drop(kFellThrough).Label("j").Drop(kJumped).Build();
+                EXPECT_EQ(Path(prog, kThreeSdas), 0)
+                        << "config " << +cfg << " r0 " << r0 << " r " << r;
+            }
+        }
+    }
+}
+
+TEST(ApfSdaOpcodeTest, NmiFromDataSection) {
+    constexpr uint8_t kSolPubSrf =
+            APF_SDA_CONFIG_ROLE_PUBLISH | APF_SDA_CONFIG_SOLICITED | APF_SDA_CONFIG_SRF_ENABLE;
+    auto run_ptr = [&](const std::vector<uint8_t>& data, uint8_t ptr) {
+        return Path(Program().Data(data).Li(0, 45).Li(1, 17)
+                            .JnansdaEq(kSolPubSrf, kTargetServiceId, 0, ptr, "j")
+                            .Drop(kFellThrough).Label("j").Drop(kJumped).Build(),
+                    kSecondSdaIncludeMacSrf);
+    };
+    std::vector<uint8_t> data(kOtherNmi, kOtherNmi + 6);
+    data.insert(data.end(), 4, 0xee);
+    data.insert(data.end(), kLocalNmi, kLocalNmi + 6);
+    EXPECT_EQ(run_ptr(data, 0), kFellThrough);
+    EXPECT_EQ(run_ptr(data, 5), kJumped);
+    EXPECT_EQ(run_ptr(data, 255), kFellThrough);  // past short program into zeroed RAM, no abort
+
+    // Exact max pointer (255 -> data offset 510, RAM offset 513): no u8 truncation in 2 * nmi_ptr.
+    std::vector<uint8_t> max_data(510, 0xee);
+    max_data.insert(max_data.end(), kLocalNmi, kLocalNmi + 6);
+    EXPECT_EQ(run_ptr(max_data, 255), kJumped);
+}
+
+TEST(ApfSdaOpcodeTest, TruncatedCompleteAndJumpWidths) {
+    // Complete final instruction (pc == program_len) jumps 1 byte past end (DROP), not EXCEPTION.
+    std::vector<uint8_t> complete = Program().Data0().Li(0, 33).Li(1, 9).Build();
+    complete.insert(complete.end(), {0xab, JNANSDAMATCH_EXT_OPCODE, 1,
+                                     APF_SDA_CONFIG_ROLE_SUBSCRIBE});
+    complete.insert(complete.end(), kTargetServiceId, kTargetServiceId + 6);
+    complete.insert(complete.end(), {0, 0});
+    EXPECT_EQ(RunProgram(complete, kThreeSdas).verdict, 0);
+
+    // Truncated instructions abort across 1-, 2-, and 4-byte immediate widths.
+    for (const std::pair<int, size_t> cut : {std::pair<int, size_t>{1, 1}, {1, 5}, {2, 3},
+                                             {4, 11}}) {
+        std::vector<uint8_t> prog = Program().Data0().Li(0, 33).Li(1, 9)
+                .Jnansda(1, APF_SDA_CONFIG_ROLE_PUBLISH, kTargetServiceId, 0, 0, "end", cut.first)
+                .Label("end").Build();
+        prog.resize(prog.size() - cut.second);
+        ExpectAbort(prog, kThreeSdas);
+    }
+
+    // 2- and 4-byte forward jumps, plus 4-byte backward jump.
+    for (const int width : {2, 4}) {
+        Program p;
+        p.Data0().Li(0, 33).Li(1, 9)
+                .Jnansda(1, APF_SDA_CONFIG_ROLE_SUBSCRIBE, kTargetServiceId, 0, 0, "far", width)
+                .Drop(kFellThrough);
+        for (int i = 0; i < 300; i++) p.Byte(0x01);
+        EXPECT_EQ(Path(p.Label("far").Drop(kJumped).Build(), kThreeSdas), kJumped) << width;
+    }
+    const std::vector<uint8_t> bwd = Program().Data0().Li(0, 33).Li(1, 9)
+            .Jmp("m").Label("back").Drop(kJumped).Label("m")
+            .Jnansda(1, APF_SDA_CONFIG_ROLE_SUBSCRIBE, kTargetServiceId, 0, 0, "back", 4)
+            .Drop(kFellThrough).Build();
+    EXPECT_EQ(Path(bwd, kThreeSdas), kJumped);
+}
+
+TEST(ApfSdaOpcodeTest, Disassembly) {
+    EXPECT_EQ(Disassemble({0xaa, 62, 0, 0x01, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 7, 0}),
+              "   0: jnansdane   r0, r1, PASS, config=0x01, srv_id=68531c277dcf, inst=7, nmi=@0");
+    std::vector<uint8_t> with_data = {0x75, 0x00, 0x06, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+                                      0xab, 62, 1, 0x09, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 7, 0};
+    EXPECT_EQ(Disassemble(with_data, 9),
+              "   9: jnansdaeq   r0, r1, DROP, config=0x09, srv_id=68531c277dcf, inst=7, "
+              "nmi=@0[021122334455]");
+    with_data.back() = 255;  // past end: no bytes
+    EXPECT_EQ(Disassemble(with_data, 9),
+              "   9: jnansdaeq   r0, r1, DROP, config=0x09, srv_id=68531c277dcf, inst=7, nmi=@510");
+    std::vector<uint8_t> one_past = with_data;
+    one_past[2] = 7;
+    one_past.insert(one_past.begin() + 9, 0x00);
+    one_past.back() = 7;  // exact 1 byte past end (3+14+6=23 vs size 22)
+    EXPECT_EQ(Disassemble(one_past, 10),
+              "  10: jnansdaeq   r0, r1, DROP, config=0x09, srv_id=68531c277dcf, inst=7, nmi=@14");
+    with_data.back() = 6;  // exact fit (3+12+6=21)
+    EXPECT_EQ(Disassemble(with_data, 9),
+              "   9: jnansdaeq   r0, r1, DROP, config=0x09, srv_id=68531c277dcf, inst=7, "
+              "nmi=@12[1c277dcf0706]");
+    EXPECT_EQ(Disassemble({0xaa, 62, 14, 0x01, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 7, 0}),
+              "   0: jnansdane   r0, r1, cnt_and_pass[cnt=7], config=0x01, "
+              "srv_id=68531c277dcf, inst=7, nmi=@0");
+    EXPECT_EQ(Disassemble({0xab, 62, 15, 0x01, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 7, 0}),
+              "   0: jnansdaeq   r0, r1, cnt_and_drop[cnt=7], config=0x01, "
+              "srv_id=68531c277dcf, inst=7, nmi=@0");
+    EXPECT_EQ(Disassemble({0xac, 0, 62, 0, 1, 0x00, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf, 0, 0}),
+              "   0: jnansdane   r0, r1, DROP, config=0x00, srv_id=68531c277dcf, inst=0, nmi=@0");
+    EXPECT_EQ(Disassemble({0xaf, 0, 0, 0, 62, 0xff, 0xff, 0xff, 0xee, 0x01, 0x68, 0x53, 0x1c,
+                           0x27, 0x7d, 0xcf, 1, 0}),
+              "   0: jnansdaeq   r0, r1, 0, config=0x01, srv_id=68531c277dcf, inst=1, nmi=@0");
+    // Truncated mid-Service-ID and before nmi_ptr (SRF enabled must not fabricate header bytes).
+    EXPECT_EQ(Disassemble({0xaa, 62, 0, 0x01, 0x68, 0x53}),
+              "   0: jnansdane   r0, r1, PASS, config=0x01, srv_id=685300000000, inst=0, nmi=@0");
+    EXPECT_EQ(Disassemble({0xaa, 62, 0, 0x09, 0x68, 0x53, 0x1c, 0x27, 0x7d, 0xcf}),
+              "   0: jnansdane   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, inst=0, nmi=@0");
+
+    EXPECT_EQ(DisassembleAll(FilterProgram({Subscribe(kTargetServiceId, 7, kLocalNmi)})),
+              "   0: data        6, 021122334455\n"
+              "   9: li          r0, 30\n"
+              "  11: ldm         r1, m[14]\n"
+              "  13: stm         m[1], r1\n"
+              "  15: jtlveq      r0, r1, 47, config=0x06, type=0x33\n"
+              "  20: jtlvne      r0, r1, 45, config=0x06, type=0x03\n"
+              "  25: jnansdaeq   r0, r1, 47, config=0x09, srv_id=68531c277dcf, inst=7, "
+              "nmi=@0[021122334455]\n"
+              "  37: add         r0, r1\n"
+              "  38: ldm         r1, m[1]\n"
+              "  40: jmp         20\n"
+              "  45: drop        counter=10\n"
+              "  47: drop        counter=11");
 }
 
 }  // namespace apf

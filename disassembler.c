@@ -563,6 +563,30 @@ disas_ret apf_disassemble(const uint8_t* program, uint32_t program_len, uint32_t
                     bprintf(", config=0x%02x, type=0x%02x", config, type);
                     break;
                 }
+                case JNANSDAMATCH_EXT_OPCODE: {
+                    const uint32_t jump_offs = DECODE_IMM(1u << (len_field - 1));
+                    const uint32_t config = DECODE_IMM(1);
+                    uint8_t srv_id[6];
+                    for (int j = 0; j < 6; j++) srv_id[j] = (uint8_t)DECODE_IMM(1);
+                    const uint32_t inst = DECODE_IMM(1);
+                    const bool has_nmi_ptr = (*ptr2pc < program_len);
+                    const uint32_t nmi_ptr = DECODE_IMM(1);
+                    print_opcode(reg_num ? "jnansdaeq" : "jnansdane");
+                    bprintf("r0, r1, ");
+                    print_jump_target(*ptr2pc + jump_offs, program_len);
+                    bprintf(", config=0x%02x, srv_id=", config);
+                    for (int j = 0; j < 6; j++) bprintf("%02x", srv_id[j]);
+                    bprintf(", inst=%u, nmi=@%u", inst, 2 * nmi_ptr);
+                    if (has_nmi_ptr && (config & APF_SDA_CONFIG_SRF_ENABLE) &&
+                        3 + 2 * nmi_ptr + 6 <= program_len) {
+                        bprintf("[");
+                        for (uint32_t j = 0; j < 6; j++) {
+                            bprintf("%02x", program[3 + 2 * nmi_ptr + j]);
+                        }
+                        bprintf("]");
+                    }
+                    break;
+                }
                 default:
                     bprintf("unknown_ext %u", imm);
                     break;

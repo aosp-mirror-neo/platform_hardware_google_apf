@@ -75,6 +75,24 @@ class Program {
     Program& JtlvEq(uint8_t config, uint8_t type, const std::string& label) {
         return Jtlv(1, config, type, label);
     }
+    // Places 'bytes' in the data section at offset 3 (addressed as 3 + 2 * ptr).
+    Program& Data(const std::vector<uint8_t>& bytes) {
+        Op(JMP_OPCODE, 2, 1)
+                .Byte(static_cast<int>(bytes.size() >> 8))
+                .Byte(static_cast<int>(bytes.size()));
+        for (const uint8_t b : bytes) Byte(b);
+        return *this;
+    }
+    Program& Jnansda(int r, uint8_t config, const uint8_t* srv_id, uint8_t inst, uint8_t nmi_ptr,
+                     const std::string& label, int width = 1) {
+        ExtJump(JNANSDAMATCH_EXT_OPCODE, r, label, width, 9).Byte(config);
+        for (int i = 0; i < 6; i++) Byte(srv_id[i]);
+        return Byte(inst).Byte(nmi_ptr);
+    }
+    Program& JnansdaEq(uint8_t config, const uint8_t* srv_id, uint8_t inst, uint8_t nmi_ptr,
+                       const std::string& label) {
+        return Jnansda(1, config, srv_id, inst, nmi_ptr, label);
+    }
     Program& Drop(uint8_t counter) { return Op(PASSDROP_OPCODE, 1, 1).Byte(counter); }
     Program& Label(const std::string& name) {
         labels_[name] = bytes_.size();

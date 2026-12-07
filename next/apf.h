@@ -474,6 +474,37 @@ typedef union {
  */
 #define JTLVMATCH_EXT_OPCODE 61
 
+/* next-nan only: next/ treats 62 as an unknown extended opcode.
+ * Matches a Wi-Fi Aware (NAN) Service Descriptor Attribute (SDA) payload at
+ * packet[R0 .. R0 + R1) against one local service (see next-nan/apf_sda.h).
+ * Typically follows JTLVMATCH (config=0x06, type=0x03).
+ *
+ * R=0 (jnansdane): jump if ignored (no match, SRF-excluded, or malformed SDA).
+ * R=1 (jnansdaeq): jump if matched (Publish, Subscribe, or Follow-up to pass).
+ * R0 (SDA offset) and R1 (SDA length) are unchanged ('add r0, r1' advances).
+ * Truncated immediates, invalid config, NULL packet, or out-of-bounds
+ * [R0, R0 + R1) abort with EXCEPTION (fail-open PASS).
+ *
+ * imm1:     Extended opcode 62 (1/2/4 B per len_field).
+ * imm2:     Jump offset (same width as imm1; 4 B supports backward jumps).
+ * imm3(u8): SDA config bitmask (APF_SDA_CONFIG_* below; reserved bits/roles -> EXCEPTION):
+ *   Bit:    7     6     5     4     3     2     1     0
+ *        +-----------------------+-----+-----+-----------+
+ *        |    Reserved (=0)      | SRF | Sol | Role(0-1) |
+ *        +-----------------------+-----+-----+-----------+
+ * imm4(6B): Expected Service ID (skipped if SDA Service Control bit 7 is set).
+ * imm5(u8): Local Subscriber instance ID (0 = wildcard; Publish replies only).
+ * imm6(u8): 6B local device NMI at RAM offset 3 + 2 * imm6 (assumes 3-byte
+ *           'datajmp u16', like JBSPTRMATCH; used only if SRF is enabled).
+ * e.g. "jnansdaeq r0, r1, label, config=0x09, srv_id=68531c277dcf, inst=7, nmi=@0[021122334455]"
+ */
+#define JNANSDAMATCH_EXT_OPCODE 62
+// Config flags for imm3 of JNANSDAMATCH (OR one ROLE with optional flags):
+#define APF_SDA_CONFIG_ROLE_PUBLISH   0x00u  // Local Publisher (Follow-up; Subscribe if SOLICITED)
+#define APF_SDA_CONFIG_ROLE_SUBSCRIBE 0x01u  // Local Subscriber (Publish w/ imm5, Follow-up)
+#define APF_SDA_CONFIG_SOLICITED      0x04u  // Publisher-only: set for solicited/ranging/P2P USD
+#define APF_SDA_CONFIG_SRF_ENABLE     0x08u  // Filter by SDA SRF using device NMI at imm6
+
 /* APFv8: Register <-> memory-slot ALU operations across all 16 temporary slots m[0..15].
  * Each operation occupies a 16-opcode block: imm = BASE + slot (slot in 0..15).
  * R selects the register operand (R0 or R1) and preserves the other register.
