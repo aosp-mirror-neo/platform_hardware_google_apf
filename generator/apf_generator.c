@@ -360,6 +360,39 @@ static int apf_gen_add_branch_insn(struct apf_generator *gen, uint8_t opcode,
     return 0;
 }
 
+static bool supports_post_v61_opcodes(const struct apf_generator *gen) {
+    return gen->version > APF_VERSION_61;
+}
+
+static bool supports_nan_opcodes(const struct apf_generator *gen) {
+    /* apf_version alone cannot distinguish next-nan/ from mainline next/. */
+    return supports_post_v61_opcodes(gen);
+}
+
+static int apf_gen_add_branch_extra_insn(struct apf_generator *gen, uint8_t opcode,
+                                         enum apf_register reg, bool has_imm, uint32_t imm,
+                                         apf_label tgt_label, const uint8_t *extra_data,
+                                         uint32_t extra_len) {
+    uint8_t *extra = malloc(extra_len);
+    if (!extra) {
+        return apf_gen_fail_with(gen, APF_GEN_ERR_OUT_OF_MEMORY);
+    }
+    memcpy(extra, extra_data, extra_len);
+
+    struct apf_instruction *insn = apf_gen_add_insn(gen, opcode, (uint8_t)reg);
+    if (!insn) {
+        free(extra);
+        return -1;
+    }
+    insn->has_imm = has_imm;
+    insn->imm = imm;
+    insn->has_target = true;
+    insn->target_label = tgt_label.id;
+    insn->extra_bytes = extra;
+    insn->extra_len = extra_len;
+    return 0;
+}
+
 /*
  * -------------------------------------------------------------------------
  * Packet Load Instructions
@@ -1001,6 +1034,46 @@ int apf_gen_add_jdnsqeqsafe2(struct apf_generator *gen, apf_label tgt_label, uin
                              uint8_t qtype2, const uint8_t *qnames, uint16_t qnames_len) {
     return add_dns_match2(gen, APF_REG_R1, JDNSQMATCHSAFE2_EXT_OPCODE, tgt_label,
                           qtype1, qtype2, qnames, qnames_len);
+}
+
+/*
+ * -------------------------------------------------------------------------
+ * TLV Matching Instructions (next-nan)
+ * -------------------------------------------------------------------------
+ */
+static bool is_valid_tlv_config(uint8_t config) {
+    if ((config & APF_TLV_CONFIG_RESERVED_MASK) != 0u) {
+        return false;
+    }
+    if ((config & (APF_TLV_CONFIG_LEN_2B | APF_TLV_CONFIG_LEN_LE)) == APF_TLV_CONFIG_LEN_LE) {
+        return false;
+    }
+    return true;
+}
+
+static int add_jtlvmatch_insn(struct apf_generator *gen, enum apf_register reg,
+                              apf_label tgt_label, uint8_t config, uint8_t type) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (!supports_nan_opcodes(gen) || !is_valid_tlv_config(config) ||
+        !validate_and_track_target_label(gen, tgt_label)) {
+        return apf_gen_fail(gen);
+    }
+
+    const uint8_t extra[2] = {config, type};
+    return apf_gen_add_branch_extra_insn(gen, EXT_OPCODE, reg, true, JTLVMATCH_EXT_OPCODE,
+                                         tgt_label, extra, sizeof(extra));
+}
+
+int apf_gen_add_jtlvne(struct apf_generator *gen, apf_label tgt_label,
+                       uint8_t config, uint8_t type) {
+    return add_jtlvmatch_insn(gen, APF_REG_R0, tgt_label, config, type);
+}
+
+int apf_gen_add_jtlveq(struct apf_generator *gen, apf_label tgt_label,
+                       uint8_t config, uint8_t type) {
+    return add_jtlvmatch_insn(gen, APF_REG_R1, tgt_label, config, type);
 }
 
 /*

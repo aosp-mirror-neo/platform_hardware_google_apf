@@ -191,6 +191,32 @@ int apf_gen_add_jdnsqnesafe2(struct apf_generator *gen, apf_label tgt_label, uin
 int apf_gen_add_jdnsqeqsafe2(struct apf_generator *gen, apf_label tgt_label, uint8_t qtype1,
                              uint8_t qtype2, const uint8_t *qnames, uint16_t qnames_len);
 
+/*
+ * TLV Matching Instructions (next-nan only; requires apf_version > APF_VERSION_61).
+ * Note: apf_version alone cannot verify next-nan support (mainline next/ shares
+ * APF_VERSION 20261204 and rejects extended opcode 61 with EXCEPTION), so the
+ * caller must ensure the target firmware is built with next-nan.
+ *
+ * Searches the TLV chain in [R0, min(R1, packet_len)) for the first TLV whose
+ * 1-byte type equals @type. On match, writes value offset to R0 and value
+ * length to R1 (leaving R0/R1 unchanged otherwise). jtlvne jumps when not found
+ * or malformed; jtlveq jumps when found.
+ *
+ * Config bitmask constants match next-nan/apf_tlv.h: reserved bits (0, 6, 7)
+ * must be 0, and APF_TLV_CONFIG_LEN_LE requires APF_TLV_CONFIG_LEN_2B.
+ */
+#define APF_TLV_CONFIG_LEN_2B_SHIFT    1u    /* bit 1: 2-byte Length (else 1-byte) */
+#define APF_TLV_CONFIG_LEN_2B          (1u << APF_TLV_CONFIG_LEN_2B_SHIFT)
+#define APF_TLV_CONFIG_LEN_LE          0x04u /* bit 2: little-endian 2-byte Length (else BE) */
+#define APF_TLV_CONFIG_UNIT_SHIFT_POS  3u    /* bits 3-4: 2-bit shift n (unit = 1 << n bytes) */
+#define APF_TLV_CONFIG_UNIT_SHIFT_MASK 0x03u
+#define APF_TLV_CONFIG_INCLUDES_HDR    0x20u /* bit 5: Length includes Type and Length fields */
+
+int apf_gen_add_jtlvne(struct apf_generator *gen, apf_label tgt_label,
+                       uint8_t config, uint8_t type);
+int apf_gen_add_jtlveq(struct apf_generator *gen, apf_label tgt_label,
+                       uint8_t config, uint8_t type);
+
 /* Arithmetic and Immediate Instructions */
 int apf_gen_add_add(struct apf_generator *gen, enum apf_register reg, int32_t val);
 int apf_gen_add_mul(struct apf_generator *gen, enum apf_register reg, uint32_t val);

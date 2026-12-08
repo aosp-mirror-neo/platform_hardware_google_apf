@@ -30,6 +30,7 @@
 namespace {
 
 constexpr uint32_t kDefaultRamLen = 4096;
+constexpr uint32_t kApfVersionNextNan = 20261204;
 
 struct ApfGeneratorDeleter {
     void operator()(struct apf_generator *gen) const { apf_generator_free(gen); }
@@ -56,7 +57,11 @@ UniqueByteBuf GenerateProgram(struct apf_generator *gen, size_t *out_len) {
         *out_len = 0;
         return nullptr;
     }
-    UniqueByteBuf buf(static_cast<uint8_t *>(malloc(req_len > 0 ? req_len : 1)));
+    if (req_len == 0) {
+        *out_len = 0;
+        return nullptr;
+    }
+    UniqueByteBuf buf(static_cast<uint8_t *>(malloc(req_len)));
     if (!buf) {
         *out_len = 0;
         return nullptr;
@@ -2464,5 +2469,256 @@ TEST(ApfGeneratorTest, testRamModelErrorReportingAndCallerBuffer) {
                       "7: debugbuf    size=988",
                       "11: pass",
                   }));
+    }
+}
+
+TEST(ApfGeneratorTest, testJtlvMatch) {
+    constexpr uint8_t kCfgNan = APF_TLV_CONFIG_LEN_2B | APF_TLV_CONFIG_LEN_LE;
+    constexpr uint8_t kCfgIcmpv6Nd =
+        APF_TLV_CONFIG_INCLUDES_HDR | (3u << APF_TLV_CONFIG_UNIT_SHIFT_POS);
+    constexpr uint8_t kCfgAllValid = APF_TLV_CONFIG_LEN_2B | APF_TLV_CONFIG_LEN_LE |
+                                     (APF_TLV_CONFIG_UNIT_SHIFT_MASK
+                                      << APF_TLV_CONFIG_UNIT_SHIFT_POS) |
+                                     APF_TLV_CONFIG_INCLUDES_HDR;
+    static_assert(kCfgNan == 0x06u);
+    static_assert(kCfgIcmpv6Nd == 0x38u);
+    static_assert(kCfgAllValid == 0x3Eu);
+
+    // 1. jtlvne/jtlveq with common configs, boundary types, special targets, and forward label
+    {
+        auto gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen, nullptr);
+        const apf_label lbl_found = apf_gen_alloc_label(gen.get());
+        ASSERT_NE(lbl_found.id, APF_LABEL_INVALID.id);
+
+        EXPECT_EQ(apf_gen_add_jtlvne(gen.get(), APF_LABEL_DROP, 0x00, 0xdd), 0);
+        EXPECT_EQ(apf_gen_add_jtlveq(gen.get(), lbl_found, kCfgNan, 0x03), 0);
+        EXPECT_EQ(apf_gen_add_jtlvne(gen.get(), APF_LABEL_PASS, kCfgIcmpv6Nd, 0x19), 0);
+        EXPECT_EQ(apf_gen_add_jtlveq(gen.get(), apf_gen_cnt_pass_label(7), APF_TLV_CONFIG_LEN_2B,
+                                     0x00),
+                  0);
+        EXPECT_EQ(apf_gen_add_jtlvne(gen.get(), apf_gen_cnt_drop_label(8), kCfgAllValid, 0xff), 0);
+        EXPECT_EQ(apf_gen_define_label(gen.get(), lbl_found), 0);
+        EXPECT_EQ(apf_gen_add_pass(gen.get()), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        ASSERT_EQ(len, 33u);
+        EXPECT_EQ(len, apf_gen_get_program_len(gen.get()));
+
+        // Verify exact raw 5-byte encoding of first jtlvne (at offset 7) and jtlveq (at offset 12)
+        // offset 7: [EXT(21)<<3 | lf(1)<<1 | R=0]=0xAA, ext=61(0x3D), jump_offs=22(34-12), 0x00, 0xdd
+        EXPECT_EQ(buf.get()[7], 0xAAu);
+        EXPECT_EQ(buf.get()[8], 0x3Du);
+        EXPECT_EQ(buf.get()[9], 22u);
+        EXPECT_EQ(buf.get()[10], 0x00u);
+        EXPECT_EQ(buf.get()[11], 0xDDu);
+        // offset 12: [EXT(21)<<3 | lf(1)<<1 | R=1]=0xAB, ext=61(0x3D), jump_offs=15(32-17), 0x06, 0x03
+        EXPECT_EQ(buf.get()[12], 0xABu);
+        EXPECT_EQ(buf.get()[13], 0x3Du);
+        EXPECT_EQ(buf.get()[14], 15u);
+        EXPECT_EQ(buf.get()[15], 0x06u);
+        EXPECT_EQ(buf.get()[16], 0x03u);
+
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4031",
+                      "7: jtlvne      r0, r1, DROP, config=0x00, type=0xdd",
+                      "12: jtlveq      r0, r1, 32, config=0x06, type=0x03",
+                      "17: jtlvne      r0, r1, PASS, config=0x38, type=0x19",
+                      "22: jtlveq      r0, r1, cnt_and_pass[cnt=7], config=0x02, type=0x00",
+                      "27: jtlvne      r0, r1, cnt_and_drop[cnt=8], config=0x3e, type=0xff",
+                      "32: pass",
+                  }));
+    }
+
+    // 2. TLV walk loop with 1-byte forward exit and 4-byte backward jump
+    {
+        auto gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen, nullptr);
+        const apf_label lbl_loop = apf_gen_alloc_label(gen.get());
+        const apf_label lbl_done = apf_gen_alloc_label(gen.get());
+        ASSERT_NE(lbl_loop.id, APF_LABEL_INVALID.id);
+        ASSERT_NE(lbl_done.id, APF_LABEL_INVALID.id);
+
+        EXPECT_EQ(apf_gen_add_li(gen.get(), APF_REG_R0, 30), 0);
+        EXPECT_EQ(apf_gen_add_ldm(gen.get(), APF_REG_R1, APF_MEM_PACKET_SIZE), 0);
+        EXPECT_EQ(apf_gen_define_label(gen.get(), lbl_loop), 0);
+        EXPECT_EQ(apf_gen_add_jtlvne(gen.get(), lbl_done, kCfgNan, 0x03), 0);
+        EXPECT_EQ(apf_gen_add_add_reg(gen.get(), APF_REG_R0), 0);
+        EXPECT_EQ(apf_gen_add_ldm(gen.get(), APF_REG_R1, APF_MEM_PACKET_SIZE), 0);
+        EXPECT_EQ(apf_gen_add_jtlveq(gen.get(), lbl_loop, kCfgNan, 0x03), 0);
+        EXPECT_EQ(apf_gen_define_label(gen.get(), lbl_done), 0);
+        EXPECT_EQ(apf_gen_add_drop(gen.get()), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        ASSERT_EQ(len, 31u);
+        // Backward jtlveq at offset 19 must be 11 bytes (4B ext + 4B target):
+        // header = (21<<3)|(3<<1)|1 = 0xAF, target = 11 - 30 = -19 = 0xFFFFFFED
+        EXPECT_EQ(buf.get()[19], 0xAFu);
+        EXPECT_EQ(buf.get()[20], 0x00u);
+        EXPECT_EQ(buf.get()[21], 0x00u);
+        EXPECT_EQ(buf.get()[22], 0x00u);
+        EXPECT_EQ(buf.get()[23], 0x3Du);
+        EXPECT_EQ(buf.get()[24], 0xFFu);
+        EXPECT_EQ(buf.get()[25], 0xFFu);
+        EXPECT_EQ(buf.get()[26], 0xFFu);
+        EXPECT_EQ(buf.get()[27], 0xEDu);
+        EXPECT_EQ(buf.get()[28], 0x06u);
+        EXPECT_EQ(buf.get()[29], 0x03u);
+
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4041",
+                      "7: li          r0, 30",
+                      "9: ldm         r1, m[14]",
+                      "11: jtlvne      r0, r1, 30, config=0x06, type=0x03",
+                      "16: add         r0, r1",
+                      "17: ldm         r1, m[14]",
+                      "19: jtlveq      r0, r1, 11, config=0x06, type=0x03",
+                      "30: drop",
+                  }));
+    }
+
+    // 3. 0-distance jump (keeps len_field=1), 2-byte forward jump (7B), and 4-byte forward jump (11B)
+    {
+        // 0-distance jump to PASS must keep len_field = 1 (EXT_OPCODE cannot shrink to len_field = 0)
+        auto gen0 = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen0, nullptr);
+        EXPECT_EQ(apf_gen_add_jtlvne(gen0.get(), APF_LABEL_PASS, kCfgNan, 0x03), 0);
+        size_t len0 = 0;
+        auto buf0 = GenerateProgram(gen0.get(), &len0);
+        ASSERT_NE(buf0, nullptr);
+        ASSERT_EQ(len0, 12u);
+        const uint8_t expected0[] = {0xAA, 0x3D, 0x00, kCfgNan, 0x03};
+        EXPECT_EQ(memcmp(buf0.get() + 7, expected0, sizeof(expected0)), 0);
+        EXPECT_EQ(DisassembleProgram(buf0.get(), len0),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4060",
+                      "7: jtlvne      r0, r1, PASS, config=0x06, type=0x03",
+                  }));
+
+        auto gen2 = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen2, nullptr);
+        const std::vector<uint8_t> pad300(300, 0x22);
+        EXPECT_EQ(apf_gen_add_jtlvne(gen2.get(), APF_LABEL_PASS, kCfgNan, 0x03), 0);
+        EXPECT_EQ(apf_gen_add_jbsne(gen2.get(), APF_LABEL_DROP, pad300.data(),
+                                    static_cast<uint16_t>(pad300.size())),
+                  0);
+        size_t len2 = 0;
+        auto buf2 = GenerateProgram(gen2.get(), &len2);
+        ASSERT_NE(buf2, nullptr);
+        ASSERT_GE(len2, 14u);
+        // Leading jtlvne at offset 7 uses len_field=2 (0xAC), 2B ext (00 3d), 2B target
+        EXPECT_EQ(buf2.get()[7], 0xACu);
+        EXPECT_EQ(buf2.get()[8], 0x00u);
+        EXPECT_EQ(buf2.get()[9], 0x3Du);
+        EXPECT_EQ(buf2.get()[12], 0x06u);
+        EXPECT_EQ(buf2.get()[13], 0x03u);
+        const std::vector<std::string> disas2 = DisassembleProgram(buf2.get(), len2);
+        ASSERT_GE(disas2.size(), 3u);
+        EXPECT_EQ(disas2[2], "7: jtlvne      r0, r1, PASS, config=0x06, type=0x03");
+
+        auto gen4 = AllocGen(kApfVersionNextNan, 131072);
+        ASSERT_NE(gen4, nullptr);
+        const std::vector<uint8_t> chunk(2047, 0x11);
+        EXPECT_EQ(apf_gen_add_jtlveq(gen4.get(), APF_LABEL_PASS, kCfgNan, 0x03), 0);
+        for (int i = 0; i < 33; i++) {
+            EXPECT_EQ(apf_gen_add_jbsne(gen4.get(), APF_LABEL_DROP, chunk.data(), 2047), 0);
+        }
+        size_t len4 = 0;
+        auto buf4 = GenerateProgram(gen4.get(), &len4);
+        ASSERT_NE(buf4, nullptr);
+        ASSERT_GE(len4, 18u);
+        // Leading jtlveq at offset 7 uses len_field=3 (0xAF), 4B ext (00 00 00 3d), 4B target
+        EXPECT_EQ(buf4.get()[7], 0xAFu);
+        EXPECT_EQ(buf4.get()[8], 0x00u);
+        EXPECT_EQ(buf4.get()[9], 0x00u);
+        EXPECT_EQ(buf4.get()[10], 0x00u);
+        EXPECT_EQ(buf4.get()[11], 0x3Du);
+        EXPECT_EQ(buf4.get()[16], 0x06u);
+        EXPECT_EQ(buf4.get()[17], 0x03u);
+        const std::vector<std::string> disas4 = DisassembleProgram(buf4.get(), len4);
+        ASSERT_GE(disas4.size(), 3u);
+        EXPECT_EQ(disas4[2], "7: jtlveq      r0, r1, PASS, config=0x06, type=0x03");
+    }
+
+    // 4. Version guard: APFv6.1 (6100) must reject jtlvne and jtlveq
+    {
+        auto gen_v61 = AllocGen(APF_VERSION_61);
+        ASSERT_NE(gen_v61, nullptr);
+        EXPECT_EQ(apf_gen_add_pass(gen_v61.get()), 0);
+        EXPECT_EQ(apf_gen_add_jtlvne(gen_v61.get(), APF_LABEL_DROP, kCfgNan, 0x03), -1);
+        size_t err_idx = 99;
+        EXPECT_EQ(apf_gen_get_error(gen_v61.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(err_idx, 1u);
+        size_t len = 0;
+        EXPECT_EQ(GenerateProgram(gen_v61.get(), &len), nullptr);
+
+        auto gen_v61_eq = AllocGen(APF_VERSION_61);
+        ASSERT_NE(gen_v61_eq, nullptr);
+        EXPECT_EQ(apf_gen_add_jtlveq(gen_v61_eq.get(), APF_LABEL_PASS, 0x00, 0xdd), -1);
+        EXPECT_EQ(apf_gen_get_error(gen_v61_eq.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(err_idx, 0u);
+    }
+
+    // 5. Invalid config bits, LE without L2B, invalid labels, NULL gen, sticky error latching
+    {
+        EXPECT_EQ(apf_gen_add_jtlvne(nullptr, APF_LABEL_DROP, kCfgNan, 0x03), -1);
+        EXPECT_EQ(apf_gen_add_jtlveq(nullptr, APF_LABEL_PASS, kCfgNan, 0x03), -1);
+
+        const uint8_t bad_configs[] = {
+            0x01,  // reserved bit 0
+            0x40,  // reserved bit 6
+            0x80,  // reserved bit 7
+            0xC1,  // all reserved bits
+            0x46,  // reserved bit 6 with valid L2B|LE
+            0x04,  // LE without L2B
+            0x0C,  // LE without L2B + unit shift
+            0x24,  // LE without L2B + includes hdr
+            0x3C,  // LE without L2B + includes hdr + max unit shift
+            0xFF,  // all bits set
+        };
+        for (const uint8_t cfg : bad_configs) {
+            auto g = AllocGen(kApfVersionNextNan);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_jtlvne(g.get(), APF_LABEL_DROP, cfg, 0x03), -1)
+                << "config=0x" << std::hex << static_cast<unsigned>(cfg);
+            EXPECT_EQ(apf_gen_add_jtlveq(g.get(), APF_LABEL_PASS, cfg, 0x03), -1)
+                << "config=0x" << std::hex << static_cast<unsigned>(cfg);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 0u);
+        }
+
+        // Invalid labels (including raw out-of-range counter/user IDs) & sticky error latching
+        auto g = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(g, nullptr);
+        EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+        EXPECT_EQ(apf_gen_add_jtlveq(g.get(), APF_LABEL_INVALID, kCfgNan, 0x03), -1);
+        EXPECT_EQ(apf_gen_add_jtlvne(g.get(), apf_label{12}, kCfgNan, 0x03), -1);
+        EXPECT_EQ(apf_gen_add_jtlvne(g.get(), apf_label{-100}, kCfgNan, 0x03), -1);
+        EXPECT_EQ(apf_gen_add_jtlveq(g.get(), APF_LABEL_PASS, kCfgNan, 0x03), 0);
+        size_t err_idx = 99;
+        EXPECT_EQ(apf_gen_get_error(g.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(err_idx, 1u);
+        size_t len = 0;
+        EXPECT_EQ(GenerateProgram(g.get(), &len), nullptr);
+    }
+
+    // 6. ALREADY_GENERATED takes precedence over invalid config or unsupported version
+    {
+        auto g = AllocGen(APF_VERSION_61);
+        ASSERT_NE(g, nullptr);
+        EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+        size_t len = 0;
+        ASSERT_NE(GenerateProgram(g.get(), &len), nullptr);
+        EXPECT_EQ(apf_gen_add_jtlvne(g.get(), APF_LABEL_DROP, 0xFF, 0x03), -1);
+        EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
     }
 }
