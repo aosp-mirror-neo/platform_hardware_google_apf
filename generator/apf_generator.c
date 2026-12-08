@@ -600,11 +600,12 @@ int apf_gen_add_jbseq_multi(struct apf_generator *gen, apf_label tgt_label,
 
 /*
  * Helper to find or append a byte sequence in the leading JMPDATA instruction.
- * When count_by_two is true (for speculative JBSPTRMATCH placement, whose
- * 1-byte pointer encodes offset / 2), offsets step by 2 bytes (0, 2, ..., 510)
- * and capacity overflows return -1 without latching an error so the caller can
- * fall back to LI + JBSMATCH. When false (for PKTDATACOPY/EDATACOPY), offsets
- * step by 1 byte and exceeding 65535 bytes latches APF_GEN_ERR_DATA_OVERFLOW.
+ * When count_by_two is true (for JBSPTRMATCH pattern placement and JNANSDAMATCH
+ * NMI placement, whose 1-byte pointer encodes offset / 2), offsets step by 2
+ * bytes (0, 2, ..., 510) and capacity overflows return -1 without latching an
+ * error so the caller can fall back to LI + JBSMATCH or latch DATA_OVERFLOW.
+ * When false (for PKTDATACOPY/EDATACOPY), offsets step by 1 byte and exceeding
+ * 65535 bytes latches APF_GEN_ERR_DATA_OVERFLOW.
  */
 static int find_or_append_data_bytes(struct apf_generator *gen, const uint8_t *bytes,
                                      uint32_t total_len, bool count_by_two) {
@@ -1074,6 +1075,78 @@ int apf_gen_add_jtlvne(struct apf_generator *gen, apf_label tgt_label,
 int apf_gen_add_jtlveq(struct apf_generator *gen, apf_label tgt_label,
                        uint8_t config, uint8_t type) {
     return add_jtlvmatch_insn(gen, APF_REG_R1, tgt_label, config, type);
+}
+
+/*
+ * -------------------------------------------------------------------------
+ * NAN SDA Matching Instructions (next-nan)
+ * -------------------------------------------------------------------------
+ */
+static bool is_valid_sda_config(uint8_t config) {
+    if ((config & APF_SDA_CONFIG_RESERVED_MASK) != 0u) {
+        return false;
+    }
+    if ((config & APF_SDA_CONFIG_ROLE_MASK) > APF_SDA_CONFIG_ROLE_SUBSCRIBE) {
+        return false;
+    }
+    return true;
+}
+
+static int add_jnansdamatch_insn(struct apf_generator *gen, enum apf_register reg,
+                                 apf_label tgt_label, uint8_t config, const uint8_t *srv_id,
+                                 uint8_t local_inst_id, const uint8_t *local_nmi) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    const bool srf_enable = (config & APF_SDA_CONFIG_SRF_ENABLE) != 0u;
+    const uint32_t saved_max_cnt = gen->max_cnt;
+    if (!supports_nan_opcodes(gen) || !srv_id || !is_valid_sda_config(config) ||
+        (srf_enable && !local_nmi) || !validate_and_track_target_label(gen, tgt_label)) {
+        return apf_gen_fail(gen);
+    }
+
+    const uint32_t saved_data_size = gen->insns[0].extra_len;
+    uint8_t nmi_ptr = 0;
+    if (srf_enable) {
+        const int rel_ofs = find_or_append_data_bytes(gen, local_nmi, APF_SDA_NMI_LEN, true);
+        if (rel_ofs < 0) {
+            gen->max_cnt = saved_max_cnt;
+            if (gen->err == APF_GEN_ERR_OUT_OF_MEMORY) {
+                return -1;
+            }
+            return apf_gen_fail_with(gen, APF_GEN_ERR_DATA_OVERFLOW);
+        }
+        nmi_ptr = (uint8_t)(rel_ofs / 2);
+    }
+
+    uint8_t extra[1u + APF_SDA_SRV_ID_LEN + 2u];
+    extra[0] = config;
+    memcpy(extra + 1, srv_id, APF_SDA_SRV_ID_LEN);
+    extra[1u + APF_SDA_SRV_ID_LEN] = local_inst_id;
+    extra[2u + APF_SDA_SRV_ID_LEN] = nmi_ptr;
+
+    if (apf_gen_add_branch_extra_insn(gen, EXT_OPCODE, reg, true, JNANSDAMATCH_EXT_OPCODE,
+                                      tgt_label, extra, sizeof(extra)) < 0) {
+        gen->insns[0].extra_len = saved_data_size;
+        gen->insns[0].imm = saved_data_size;
+        gen->max_cnt = saved_max_cnt;
+        return -1;
+    }
+    return 0;
+}
+
+int apf_gen_add_jnansdane(struct apf_generator *gen, apf_label tgt_label, uint8_t config,
+                          const uint8_t *srv_id, uint8_t local_inst_id,
+                          const uint8_t *local_nmi) {
+    return add_jnansdamatch_insn(gen, APF_REG_R0, tgt_label, config, srv_id,
+                                 local_inst_id, local_nmi);
+}
+
+int apf_gen_add_jnansdaeq(struct apf_generator *gen, apf_label tgt_label, uint8_t config,
+                          const uint8_t *srv_id, uint8_t local_inst_id,
+                          const uint8_t *local_nmi) {
+    return add_jnansdamatch_insn(gen, APF_REG_R1, tgt_label, config, srv_id,
+                                 local_inst_id, local_nmi);
 }
 
 /*

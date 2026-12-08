@@ -217,6 +217,39 @@ int apf_gen_add_jtlvne(struct apf_generator *gen, apf_label tgt_label,
 int apf_gen_add_jtlveq(struct apf_generator *gen, apf_label tgt_label,
                        uint8_t config, uint8_t type);
 
+/*
+ * NAN Service Descriptor Attribute (SDA) Matching Instructions (next-nan only;
+ * requires apf_version > APF_VERSION_61). Note: apf_version alone cannot verify
+ * next-nan support (mainline next/ shares APF_VERSION 20261204 and rejects
+ * extended opcode 62 with EXCEPTION), so the caller must ensure the target
+ * firmware is built with next-nan.
+ *
+ * Evaluates the NAN SDA payload in [R0, R0 + R1) against a 6-byte @srv_id,
+ * @config, @local_inst_id (0 = wildcard), and optional 6-byte @local_nmi.
+ * R0 and R1 are left unchanged. jnansdane jumps on ignore; jnansdaeq jumps
+ * on match (Publish, Subscribe, or Follow-up pass reason). Out-of-bounds
+ * [R0, R0 + R1) or NULL packet aborts with EXCEPTION.
+ *
+ * Config bitmask constants match next/apf.h: bits 4-7 must be 0 and role must
+ * be APF_SDA_CONFIG_ROLE_PUBLISH (0) or APF_SDA_CONFIG_ROLE_SUBSCRIBE (1).
+ * When APF_SDA_CONFIG_SRF_ENABLE is set, @local_nmi must be non-NULL and is
+ * deduplicated in the JMPDATA region at an even offset <= 510 (failing with
+ * APF_GEN_ERR_DATA_OVERFLOW if it does not fit). When APF_SDA_CONFIG_SRF_ENABLE
+ * is unset, @local_nmi is ignored (may be NULL) and nmi_ptr = 0 is emitted
+ * without modifying JMPDATA.
+ */
+#define APF_SDA_CONFIG_ROLE_PUBLISH   0x00u /* Local Publisher (Follow-up; Subscribe if SOLICITED) */
+#define APF_SDA_CONFIG_ROLE_SUBSCRIBE 0x01u /* Local Subscriber (Publish w/ inst_id, Follow-up) */
+#define APF_SDA_CONFIG_SOLICITED      0x04u /* Publisher-only: set for solicited/ranging/P2P USD */
+#define APF_SDA_CONFIG_SRF_ENABLE     0x08u /* Filter by SDA SRF using device NMI at @local_nmi */
+
+int apf_gen_add_jnansdane(struct apf_generator *gen, apf_label tgt_label, uint8_t config,
+                          const uint8_t *srv_id, uint8_t local_inst_id,
+                          const uint8_t *local_nmi);
+int apf_gen_add_jnansdaeq(struct apf_generator *gen, apf_label tgt_label, uint8_t config,
+                          const uint8_t *srv_id, uint8_t local_inst_id,
+                          const uint8_t *local_nmi);
+
 /* Arithmetic and Immediate Instructions */
 int apf_gen_add_add(struct apf_generator *gen, enum apf_register reg, int32_t val);
 int apf_gen_add_mul(struct apf_generator *gen, enum apf_register reg, uint32_t val);

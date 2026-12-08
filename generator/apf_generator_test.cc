@@ -2722,3 +2722,461 @@ TEST(ApfGeneratorTest, testJtlvMatch) {
         EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
     }
 }
+
+TEST(ApfGeneratorTest, testJnansdaMatch) {
+    const uint8_t kSrv1[6] = {0x68, 0x53, 0x1C, 0x27, 0x7D, 0xCF};
+    const uint8_t kSrv2[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+    const uint8_t kNmi1[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    const uint8_t kNmi2[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+    const uint8_t kUnusedNmi[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02};
+
+    static_assert(APF_SDA_CONFIG_ROLE_PUBLISH == 0x00u);
+    static_assert(APF_SDA_CONFIG_ROLE_SUBSCRIBE == 0x01u);
+    static_assert(APF_SDA_CONFIG_SOLICITED == 0x04u);
+    static_assert(APF_SDA_CONFIG_SRF_ENABLE == 0x08u);
+
+    // 1. jnansdaeq/jnansdane role/solicited/SRF combos, NMI dedup, SRF-off ignores local_nmi
+    {
+        auto gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen, nullptr);
+        const apf_label lbl_pass = apf_gen_alloc_label(gen.get());
+        ASSERT_NE(lbl_pass.id, APF_LABEL_INVALID.id);
+
+        // Subscriber + SRF (0x09): places kNmi1 at @0
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      gen.get(), lbl_pass,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 7, kNmi1),
+                  0);
+        // Solicited publisher + SRF (0x0C) with same kNmi1: deduplicates to @0
+        EXPECT_EQ(apf_gen_add_jnansdane(gen.get(), APF_LABEL_DROP,
+                                        APF_SDA_CONFIG_ROLE_PUBLISH | APF_SDA_CONFIG_SOLICITED |
+                                            APF_SDA_CONFIG_SRF_ENABLE,
+                                        kSrv2, 0, kNmi1),
+                  0);
+        // Unsolicited publisher + SRF (0x08) with distinct kNmi2: places at @6 (nmi_ptr=3)
+        EXPECT_EQ(apf_gen_add_jnansdaeq(gen.get(), apf_gen_cnt_pass_label(7),
+                                        APF_SDA_CONFIG_ROLE_PUBLISH | APF_SDA_CONFIG_SRF_ENABLE,
+                                        kSrv1, 255, kNmi2),
+                  0);
+        // SRF disabled with NULL local_nmi: emits nmi_ptr=0 without modifying JMPDATA
+        EXPECT_EQ(apf_gen_add_jnansdane(gen.get(), apf_gen_cnt_drop_label(8),
+                                        APF_SDA_CONFIG_ROLE_SUBSCRIBE, kSrv1, 1, nullptr),
+                  0);
+        // SRF disabled with non-NULL local_nmi: ignores kUnusedNmi, emits nmi_ptr=0, no JMPDATA
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      gen.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_PUBLISH | APF_SDA_CONFIG_SOLICITED, kSrv2, 0,
+                      kUnusedNmi),
+                  0);
+        // Subscriber + SOLICITED bit (0x05, ignored by interpreter per apf_sda.h)
+        EXPECT_EQ(apf_gen_add_jnansdane(
+                      gen.get(), lbl_pass,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SOLICITED, kSrv1, 0, nullptr),
+                  0);
+        EXPECT_EQ(apf_gen_define_label(gen.get(), lbl_pass), 0);
+        EXPECT_EQ(apf_gen_add_pass(gen.get()), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        // 3B JMPDATA header + 12B data (kNmi1+kNmi2) + 4B debugbuf + 6*12B jnansda + 1B pass = 92B
+        ASSERT_EQ(len, 92u);
+        EXPECT_EQ(len, apf_gen_get_program_len(gen.get()));
+
+        // Verify exact raw 12-byte encoding of first jnansdaeq at offset 19 (target 91 -> offs 60)
+        EXPECT_EQ(buf.get()[19], 0xABu);
+        EXPECT_EQ(buf.get()[20], 0x3Eu);
+        EXPECT_EQ(buf.get()[21], 60u);
+        EXPECT_EQ(buf.get()[22], 0x09u);
+        EXPECT_EQ(memcmp(buf.get() + 23, kSrv1, 6), 0);
+        EXPECT_EQ(buf.get()[29], 7u);
+        EXPECT_EQ(buf.get()[30], 0u);  // nmi_ptr=0 -> @0
+
+        EXPECT_EQ(
+            DisassembleProgram(buf.get(), len),
+            (std::vector<std::string>{
+                "0: data        12, 02112233445502aabbccddee",
+                "15: debugbuf    size=3972",
+                ("19: jnansdaeq   r0, r1, 91, config=0x09, srv_id=68531c277dcf, "
+                 "inst=7, nmi=@0[021122334455]"),
+                ("31: jnansdane   r0, r1, DROP, config=0x0c, srv_id=aabbccddeeff, "
+                 "inst=0, nmi=@0[021122334455]"),
+                ("43: jnansdaeq   r0, r1, cnt_and_pass[cnt=7], config=0x08, srv_id=68531c277dcf, "
+                 "inst=255, nmi=@6[02aabbccddee]"),
+                ("55: jnansdane   r0, r1, cnt_and_drop[cnt=8], config=0x01, srv_id=68531c277dcf, "
+                 "inst=1, nmi=@0"),
+                ("67: jnansdaeq   r0, r1, PASS, config=0x04, srv_id=aabbccddeeff, "
+                 "inst=0, nmi=@0"),
+                ("79: jnansdane   r0, r1, 91, config=0x05, srv_id=68531c277dcf, "
+                 "inst=0, nmi=@0"),
+                "91: pass",
+            }));
+    }
+
+    // 2. Odd-offset JMPDATA padding, exact offset 510 boundary, and DATA_OVERFLOW past 510
+    {
+        // Odd 5-byte initial data -> 1 zero pad byte -> kNmi1 lands at @6 (nmi_ptr=3)
+        auto odd_gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(odd_gen, nullptr);
+        const uint8_t odd5[5] = {0x01, 0x02, 0x03, 0x04, 0x05};
+        ASSERT_EQ(apf_gen_set_data(odd_gen.get(), odd5, sizeof(odd5)), 0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      odd_gen.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 1, kNmi1),
+                  0);
+        size_t odd_len = 0;
+        auto odd_buf = GenerateProgram(odd_gen.get(), &odd_len);
+        ASSERT_NE(odd_buf, nullptr);
+        EXPECT_EQ(
+            DisassembleProgram(odd_buf.get(), odd_len),
+            (std::vector<std::string>{
+                "0: data        12, 010203040500021122334455",
+                "15: debugbuf    size=4041",
+                ("19: jnansdaeq   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, "
+                 "inst=1, nmi=@6[021122334455]"),
+            }));
+
+        // Exact max even offset 510 succeeds (nmi_ptr = 255 -> RAM [513..519))
+        auto gen510 = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen510, nullptr);
+        const std::vector<uint8_t> pool510(510, 0xAA);
+        ASSERT_EQ(apf_gen_set_data(gen510.get(), pool510.data(), pool510.size()), 0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      gen510.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 2, kNmi1),
+                  0);
+        size_t len510 = 0;
+        auto buf510 = GenerateProgram(gen510.get(), &len510);
+        ASSERT_NE(buf510, nullptr);
+        const std::vector<std::string> disas510 = DisassembleProgram(buf510.get(), len510);
+        ASSERT_EQ(disas510.size(), 3u);
+        EXPECT_EQ(disas510[2],
+                  ("523: jnansdaeq   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, "
+                   "inst=2, nmi=@510[021122334455]"));
+
+        // 511-byte pool (next even offset 512 > 510): SRF enabled fails with DATA_OVERFLOW
+        auto gen511 = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen511, nullptr);
+        const std::vector<uint8_t> pool511(511, 0xAA);
+        ASSERT_EQ(apf_gen_set_data(gen511.get(), pool511.data(), pool511.size()), 0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      gen511.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 2, kNmi1),
+                  -1);
+        size_t err_idx = 99;
+        EXPECT_EQ(apf_gen_get_error(gen511.get(), &err_idx), APF_GEN_ERR_DATA_OVERFLOW);
+        EXPECT_EQ(err_idx, 0u);
+        EXPECT_EQ(apf_gen_get_insn_count(gen511.get()), 0u);
+        EXPECT_EQ(apf_gen_get_program_len(gen511.get()), 3u + 511u + 4u);
+
+        // 512-byte pool containing kNmi1 at even offset 2 deduplicates cleanly; SRF disabled works
+        auto gen512 = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen512, nullptr);
+        std::vector<uint8_t> pool512(512, 0xAA);
+        memcpy(pool512.data() + 2, kNmi1, sizeof(kNmi1));
+        ASSERT_EQ(apf_gen_set_data(gen512.get(), pool512.data(), pool512.size()), 0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      gen512.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 3, kNmi1),
+                  0);
+        EXPECT_EQ(apf_gen_add_jnansdane(gen512.get(), APF_LABEL_DROP,
+                                        APF_SDA_CONFIG_ROLE_PUBLISH, kSrv2, 0, kNmi2),
+                  0);
+        size_t len512 = 0;
+        auto buf512 = GenerateProgram(gen512.get(), &len512);
+        ASSERT_NE(buf512, nullptr);
+        const std::vector<std::string> disas512 = DisassembleProgram(buf512.get(), len512);
+        ASSERT_EQ(disas512.size(), 4u);
+        EXPECT_EQ(disas512[2],
+                  ("519: jnansdaeq   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, "
+                   "inst=3, nmi=@2[021122334455]"));
+        EXPECT_EQ(disas512[3],
+                  ("531: jnansdane   r0, r1, DROP, config=0x00, srv_id=aabbccddeeff, "
+                   "inst=0, nmi=@0"));
+
+        // Odd-offset NMI at @1 must NOT deduplicate: appends 1 pad byte and lands at @8
+        auto odd_nmi_gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(odd_nmi_gen, nullptr);
+        std::vector<uint8_t> odd_pool(7, 0xAA);
+        memcpy(odd_pool.data() + 1, kNmi1, sizeof(kNmi1));
+        ASSERT_EQ(apf_gen_set_data(odd_nmi_gen.get(), odd_pool.data(), odd_pool.size()), 0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      odd_nmi_gen.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 4, kNmi1),
+                  0);
+        size_t odd_nmi_len = 0;
+        auto odd_nmi_buf = GenerateProgram(odd_nmi_gen.get(), &odd_nmi_len);
+        ASSERT_NE(odd_nmi_buf, nullptr);
+        const auto odd_nmi_disas = DisassembleProgram(odd_nmi_buf.get(), odd_nmi_len);
+        ASSERT_EQ(odd_nmi_disas.size(), 3u);
+        EXPECT_EQ(odd_nmi_disas[0], "0: data        14, aa02112233445500021122334455");
+        EXPECT_EQ(odd_nmi_disas[2],
+                  ("21: jnansdaeq   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, "
+                   "inst=4, nmi=@8[021122334455]"));
+
+        // 511-byte pool with NMI only at odd offset @1 must NOT deduplicate -> DATA_OVERFLOW
+        auto odd511_gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(odd511_gen, nullptr);
+        std::vector<uint8_t> odd511_pool(511, 0xAA);
+        memcpy(odd511_pool.data() + 1, kNmi1, sizeof(kNmi1));
+        ASSERT_EQ(apf_gen_set_data(odd511_gen.get(), odd511_pool.data(), odd511_pool.size()), 0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      odd511_gen.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 4, kNmi1),
+                  -1);
+        EXPECT_EQ(apf_gen_get_error(odd511_gen.get(), nullptr), APF_GEN_ERR_DATA_OVERFLOW);
+        EXPECT_EQ(apf_gen_get_program_len(odd511_gen.get()), 3u + 511u + 4u);
+
+        // Dedup hit at exact max even offset @510 (516B pool) succeeds without growing pool
+        auto dedup510_gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(dedup510_gen, nullptr);
+        std::vector<uint8_t> dedup510_pool(516, 0xAA);
+        memcpy(dedup510_pool.data() + 510, kNmi1, sizeof(kNmi1));
+        ASSERT_EQ(apf_gen_set_data(dedup510_gen.get(), dedup510_pool.data(), dedup510_pool.size()),
+                  0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      dedup510_gen.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 5, kNmi1),
+                  0);
+        size_t dedup510_len = 0;
+        auto dedup510_buf = GenerateProgram(dedup510_gen.get(), &dedup510_len);
+        ASSERT_NE(dedup510_buf, nullptr);
+        const auto dedup510_disas = DisassembleProgram(dedup510_buf.get(), dedup510_len);
+        ASSERT_EQ(dedup510_disas.size(), 3u);
+        EXPECT_EQ(dedup510_disas[2],
+                  ("523: jnansdaeq   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, "
+                   "inst=5, nmi=@510[021122334455]"));
+
+        // Existing NMI at @512 (518B pool) is beyond max addressable offset 510 -> DATA_OVERFLOW
+        auto dedup512_gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(dedup512_gen, nullptr);
+        std::vector<uint8_t> dedup512_pool(518, 0xAA);
+        memcpy(dedup512_pool.data() + 512, kNmi1, sizeof(kNmi1));
+        ASSERT_EQ(apf_gen_set_data(dedup512_gen.get(), dedup512_pool.data(), dedup512_pool.size()),
+                  0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      dedup512_gen.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 5, kNmi1),
+                  -1);
+        EXPECT_EQ(apf_gen_get_error(dedup512_gen.get(), nullptr), APF_GEN_ERR_DATA_OVERFLOW);
+        EXPECT_EQ(apf_gen_get_program_len(dedup512_gen.get()), 3u + 518u + 4u);
+    }
+
+    // 3. Jump widths: 4B backward loop jump, 2B forward (14B), 4B forward (18B)
+    {
+        auto loop_gen = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(loop_gen, nullptr);
+        const apf_label lbl_loop = apf_gen_alloc_label(loop_gen.get());
+        const apf_label lbl_drop = apf_gen_alloc_label(loop_gen.get());
+        ASSERT_NE(lbl_loop.id, APF_LABEL_INVALID.id);
+        ASSERT_NE(lbl_drop.id, APF_LABEL_INVALID.id);
+
+        EXPECT_EQ(apf_gen_add_li(loop_gen.get(), APF_REG_R0, 30), 0);
+        EXPECT_EQ(apf_gen_add_ldm(loop_gen.get(), APF_REG_R1, APF_MEM_PACKET_SIZE), 0);
+        EXPECT_EQ(apf_gen_define_label(loop_gen.get(), lbl_loop), 0);
+        EXPECT_EQ(apf_gen_add_jtlvne(loop_gen.get(), lbl_drop,
+                                     APF_TLV_CONFIG_LEN_2B | APF_TLV_CONFIG_LEN_LE, 0x03),
+                  0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      loop_gen.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 7, kNmi1),
+                  0);
+        EXPECT_EQ(apf_gen_add_add_reg(loop_gen.get(), APF_REG_R0), 0);
+        EXPECT_EQ(apf_gen_add_ldm(loop_gen.get(), APF_REG_R1, APF_MEM_PACKET_SIZE), 0);
+        EXPECT_EQ(apf_gen_add_jnansdane(
+                      loop_gen.get(), lbl_loop,
+                      APF_SDA_CONFIG_ROLE_PUBLISH | APF_SDA_CONFIG_SOLICITED, kSrv2, 0, nullptr),
+                  0);
+        EXPECT_EQ(apf_gen_define_label(loop_gen.get(), lbl_drop), 0);
+        EXPECT_EQ(apf_gen_add_drop(loop_gen.get()), 0);
+
+        size_t loop_len = 0;
+        auto loop_buf = GenerateProgram(loop_gen.get(), &loop_len);
+        ASSERT_NE(loop_buf, nullptr);
+        // 9B data + 4B debugbuf + 2B li + 2B ldm + 5B jtlvne + 12B jnansdaeq + 1B add + 2B ldm
+        // + 18B jnansdane + 1B drop = 56B
+        ASSERT_EQ(loop_len, 56u);
+        // Backward jnansdane at offset 37: header=0xAE, ext=0x0000003E, target=17-55=-38=0xFFFFFFDA
+        EXPECT_EQ(loop_buf.get()[37], 0xAEu);
+        EXPECT_EQ(loop_buf.get()[38], 0x00u);
+        EXPECT_EQ(loop_buf.get()[39], 0x00u);
+        EXPECT_EQ(loop_buf.get()[40], 0x00u);
+        EXPECT_EQ(loop_buf.get()[41], 0x3Eu);
+        EXPECT_EQ(loop_buf.get()[42], 0xFFu);
+        EXPECT_EQ(loop_buf.get()[43], 0xFFu);
+        EXPECT_EQ(loop_buf.get()[44], 0xFFu);
+        EXPECT_EQ(loop_buf.get()[45], 0xDAu);
+        EXPECT_EQ(
+            DisassembleProgram(loop_buf.get(), loop_len),
+            (std::vector<std::string>{
+                "0: data        6, 021122334455",
+                "9: debugbuf    size=4016",
+                "13: li          r0, 30",
+                "15: ldm         r1, m[14]",
+                "17: jtlvne      r0, r1, 55, config=0x06, type=0x03",
+                ("22: jnansdaeq   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, "
+                 "inst=7, nmi=@0[021122334455]"),
+                "34: add         r0, r1",
+                "35: ldm         r1, m[14]",
+                ("37: jnansdane   r0, r1, 17, config=0x04, srv_id=aabbccddeeff, "
+                 "inst=0, nmi=@0"),
+                "55: drop",
+            }));
+
+        // 2-byte forward jump (14B instruction)
+        auto gen2 = AllocGen(kApfVersionNextNan);
+        ASSERT_NE(gen2, nullptr);
+        const std::vector<uint8_t> pad300(300, 0x22);
+        EXPECT_EQ(apf_gen_add_jnansdane(gen2.get(), APF_LABEL_PASS, APF_SDA_CONFIG_ROLE_SUBSCRIBE,
+                                        kSrv1, 0, nullptr),
+                  0);
+        EXPECT_EQ(apf_gen_add_jbsne(gen2.get(), APF_LABEL_DROP, pad300.data(),
+                                    static_cast<uint16_t>(pad300.size())),
+                  0);
+        size_t len2 = 0;
+        auto buf2 = GenerateProgram(gen2.get(), &len2);
+        ASSERT_NE(buf2, nullptr);
+        ASSERT_GE(len2, 10u);
+        EXPECT_EQ(buf2.get()[7], 0xACu);
+        EXPECT_EQ(buf2.get()[8], 0x00u);
+        EXPECT_EQ(buf2.get()[9], 0x3Eu);
+        const std::vector<std::string> disas2 = DisassembleProgram(buf2.get(), len2);
+        ASSERT_GE(disas2.size(), 3u);
+        EXPECT_EQ(disas2[2],
+                  "7: jnansdane   r0, r1, PASS, config=0x01, srv_id=68531c277dcf, inst=0, nmi=@0");
+
+        // 4-byte forward jump (18B instruction)
+        auto gen4 = AllocGen(kApfVersionNextNan, 131072);
+        ASSERT_NE(gen4, nullptr);
+        const std::vector<uint8_t> chunk(2047, 0x11);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      gen4.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 7, kNmi1),
+                  0);
+        for (int i = 0; i < 33; i++) {
+            EXPECT_EQ(apf_gen_add_jbsne(gen4.get(), APF_LABEL_DROP, chunk.data(), 2047), 0);
+        }
+        size_t len4 = 0;
+        auto buf4 = GenerateProgram(gen4.get(), &len4);
+        ASSERT_NE(buf4, nullptr);
+        ASSERT_GE(len4, 18u);
+        // 9B data + 4B debugbuf -> jnansdaeq starts at offset 13 (header=0xAF, 4B ext, 4B target)
+        EXPECT_EQ(buf4.get()[13], 0xAFu);
+        EXPECT_EQ(buf4.get()[14], 0x00u);
+        EXPECT_EQ(buf4.get()[15], 0x00u);
+        EXPECT_EQ(buf4.get()[16], 0x00u);
+        EXPECT_EQ(buf4.get()[17], 0x3Eu);
+        const std::vector<std::string> disas4 = DisassembleProgram(buf4.get(), len4);
+        ASSERT_GE(disas4.size(), 3u);
+        EXPECT_EQ(disas4[2],
+                  ("13: jnansdaeq   r0, r1, PASS, config=0x09, srv_id=68531c277dcf, "
+                   "inst=7, nmi=@0[021122334455]"));
+    }
+
+    // 4. Version guard: APFv6.1 (6100) must reject jnansdane and jnansdaeq without mutating JMPDATA
+    {
+        auto gen_v61 = AllocGen(APF_VERSION_61);
+        ASSERT_NE(gen_v61, nullptr);
+        EXPECT_EQ(apf_gen_add_pass(gen_v61.get()), 0);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(
+                      gen_v61.get(), APF_LABEL_PASS,
+                      APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 7, kNmi1),
+                  -1);
+        size_t err_idx = 99;
+        EXPECT_EQ(apf_gen_get_error(gen_v61.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(err_idx, 1u);
+        EXPECT_EQ(apf_gen_get_program_len(gen_v61.get()), 8u);  // 7B prologue + 1B pass, 0 data
+        size_t len = 0;
+        EXPECT_EQ(GenerateProgram(gen_v61.get(), &len), nullptr);
+
+        auto gen_v61_ne = AllocGen(APF_VERSION_61);
+        ASSERT_NE(gen_v61_ne, nullptr);
+        EXPECT_EQ(apf_gen_add_jnansdane(gen_v61_ne.get(), APF_LABEL_DROP,
+                                        APF_SDA_CONFIG_ROLE_PUBLISH, kSrv1, 0, nullptr),
+                  -1);
+        EXPECT_EQ(apf_gen_get_error(gen_v61_ne.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(err_idx, 0u);
+    }
+
+    // 5. Invalid config/roles/pointers/labels leave JMPDATA untouched + sticky error latching
+    {
+        EXPECT_EQ(apf_gen_add_jnansdane(nullptr, APF_LABEL_DROP, 0x00, kSrv1, 0, nullptr), -1);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(nullptr, APF_LABEL_PASS, 0x00, kSrv1, 0, nullptr), -1);
+
+        const uint8_t bad_configs[] = {
+            0x02,  // reserved role 2
+            0x03,  // reserved role 3
+            0x0A,  // reserved role 2 + SRF
+            0x0F,  // reserved role 3 + solicited + SRF
+            0x10,  // reserved bit 4
+            0x20,  // reserved bit 5
+            0x40,  // reserved bit 6
+            0x80,  // reserved bit 7
+            0xF0,  // all reserved upper bits
+            0xFF,  // all bits set
+        };
+        for (const uint8_t cfg : bad_configs) {
+            auto g = AllocGen(kApfVersionNextNan);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_jnansdaeq(g.get(), APF_LABEL_PASS, cfg, kSrv1, 0, kNmi1), -1)
+                << "config=0x" << std::hex << static_cast<unsigned>(cfg);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 0u);
+            EXPECT_EQ(apf_gen_get_program_len(g.get()), 7u);  // JMPDATA untouched
+        }
+
+        // NULL srv_id, NULL local_nmi with SRF_ENABLE, invalid label (all with zero JMPDATA mutation)
+        {
+            auto g = AllocGen(kApfVersionNextNan);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_jnansdaeq(
+                          g.get(), APF_LABEL_PASS,
+                          APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, nullptr, 0,
+                          kNmi1),
+                      -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(apf_gen_get_program_len(g.get()), 7u);
+        }
+        {
+            auto g = AllocGen(kApfVersionNextNan);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_jnansdane(
+                          g.get(), APF_LABEL_DROP,
+                          APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 0,
+                          nullptr),
+                      -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(apf_gen_get_program_len(g.get()), 7u);
+        }
+        {
+            auto g = AllocGen(kApfVersionNextNan);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            EXPECT_EQ(apf_gen_add_jnansdaeq(
+                          g.get(), APF_LABEL_INVALID,
+                          APF_SDA_CONFIG_ROLE_SUBSCRIBE | APF_SDA_CONFIG_SRF_ENABLE, kSrv1, 7,
+                          kNmi1),
+                      -1);
+            EXPECT_EQ(apf_gen_get_program_len(g.get()), 8u);  // JMPDATA untouched
+            EXPECT_EQ(apf_gen_add_jnansdane(g.get(), apf_label{12}, 0x00, kSrv1, 0, nullptr), -1);
+            EXPECT_EQ(apf_gen_add_jnansdane(g.get(), apf_label{-100}, 0x00, kSrv1, 0, nullptr), -1);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            size_t err_idx = 99;
+            EXPECT_EQ(apf_gen_get_error(g.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(err_idx, 1u);
+            size_t len = 0;
+            EXPECT_EQ(GenerateProgram(g.get(), &len), nullptr);
+        }
+    }
+
+    // 6. ALREADY_GENERATED takes precedence over invalid args or unsupported version
+    {
+        auto g = AllocGen(APF_VERSION_61);
+        ASSERT_NE(g, nullptr);
+        EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+        size_t len = 0;
+        ASSERT_NE(GenerateProgram(g.get(), &len), nullptr);
+        EXPECT_EQ(apf_gen_add_jnansdaeq(g.get(), APF_LABEL_PASS, 0xFF, nullptr, 0, nullptr), -1);
+        EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
+    }
+}
