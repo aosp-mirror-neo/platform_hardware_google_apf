@@ -29,8 +29,17 @@ extern "C" {
 
 /* Bitmask flags for slot #7 (APF_MEM_INTERNAL_STATE): */
 #define APF_INTERNAL_STATE_SUSPENDED 1
+#define APF_INTERNAL_STATE_TIMER 2 /* APFv8+ */
+
+/* APFv8 timer tick units (1/16384ths of a second; synced with apf_interpreter.h): */
+#define APF_TICKS_PER_SECOND_LOG2 14
+#define APF_TICKS_PER_SECOND (1 << APF_TICKS_PER_SECOND_LOG2)
+#define APF_TICKS_PER_MINUTE (60u * APF_TICKS_PER_SECOND)
+#define APF_TICKS_PER_HOUR   (60u * APF_TICKS_PER_MINUTE)
+#define APF_TICKS_PER_DAY    (24u * APF_TICKS_PER_HOUR)
 
 enum apf_mem_slot {
+    APF_MEM_CURRENT_TIME_16384THS = 6, /* APFv8+ (zero-filled on v6.1) */
     APF_MEM_INTERNAL_STATE = 7,
     APF_MEM_APF_VERSION = 8,
     APF_MEM_FILTER_AGE_16384THS = 9,
@@ -151,6 +160,35 @@ int apf_gen_add_joneof(struct apf_generator *gen, enum apf_register reg, apf_lab
                        const uint32_t *values, uint8_t cnt);
 int apf_gen_add_jnoneof(struct apf_generator *gen, enum apf_register reg, apf_label tgt_label,
                         const uint32_t *values, uint8_t cnt);
+
+/*
+ * APFv8 memory-slot branch instructions (requires apf_version > APF_VERSION_61;
+ * preserve R0 and R1). jmbit jumps if bit @bit (0..31, bit index, not mask) of
+ * m[0..7] is 1; jnmbit jumps if 0 (note: APF_INTERNAL_STATE_TIMER == 2 is bit 1;
+ * test masks with apf_gen_add_jmany()). jmem ops compare m[0..15] against
+ * unsigned 32-bit @val or R0; immediate jmlt/jmge require @val >= 1 (encoded
+ * as jmle/jmgt of @val - 1).
+ */
+int apf_gen_add_jmbit(struct apf_generator *gen, uint8_t slot, uint8_t bit, apf_label tgt_label);
+int apf_gen_add_jnmbit(struct apf_generator *gen, uint8_t slot, uint8_t bit, apf_label tgt_label);
+int apf_gen_add_jmeq(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmeq_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmne(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmne_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmgt(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmgt_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmle(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmle_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmlt(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmlt_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmge(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmge_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmany(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmany_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmnone(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmnone_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label);
+int apf_gen_add_jmall(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
+int apf_gen_add_jmnall(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label);
 
 /*
  * DNS Matching Instructions (all read the UDP payload start offset from R0).
@@ -277,11 +315,41 @@ int apf_gen_add_mov(struct apf_generator *gen, enum apf_register dst_reg);
 int apf_gen_add_lddw(struct apf_generator *gen, enum apf_register reg, uint16_t cnt);
 int apf_gen_add_stdw(struct apf_generator *gen, enum apf_register reg, uint16_t cnt);
 
+/*
+ * APFv8 memory-slot ALU and bit operations (requires apf_version > APF_VERSION_61;
+ * slot in 0..15, bit in 0..31). All MEM_ALU functions take (gen, reg, slot)
+ * matching ldm/stm: *_from_mem computes reg op= m[slot] (preserving the other
+ * register); *_to_mem computes m[slot] op= reg (preserving R0 and R1). min/max
+ * are unsigned; andnot complements the source operand (dst &= ~src).
+ * setbit/clrbit preserve R0 and R1.
+ */
+int apf_gen_add_add_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_add_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_sub_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_sub_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_or_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_or_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_andnot_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_andnot_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_min_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_min_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_max_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_max_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot);
+int apf_gen_add_setbit(struct apf_generator *gen, uint8_t slot, uint8_t bit);
+int apf_gen_add_clrbit(struct apf_generator *gen, uint8_t slot, uint8_t bit);
+
 /* Packet Construction and Transmission Instructions */
 /* Allocates a transmit buffer of size R0 bytes. */
 int apf_gen_add_allocate_r0(struct apf_generator *gen);
 int apf_gen_add_allocate(struct apf_generator *gen, uint16_t size);
 int apf_gen_add_allocate_ext(struct apf_generator *gen, uint16_t size);
+/*
+ * APFv8 RX buffer allocation (requires apf_version > APF_VERSION_61): allocates
+ * an output buffer injected into the host's receive path on transmit. On failure
+ * automatically executes 'pass 3'. apf_gen_add_allocate_rx() rejects size == 0.
+ */
+int apf_gen_add_allocate_rx_r0(struct apf_generator *gen);
+int apf_gen_add_allocate_rx(struct apf_generator *gen, uint16_t size);
 int apf_gen_add_transmit_without_csum(struct apf_generator *gen);
 int apf_gen_add_transmit(struct apf_generator *gen, uint8_t ip_ofs);
 int apf_gen_add_transmit_l4(struct apf_generator *gen, uint8_t ip_ofs, uint8_t csum_ofs,
@@ -305,6 +373,20 @@ int apf_gen_add_epktcopy(struct apf_generator *gen, uint16_t len);
 int apf_gen_add_edatacopy(struct apf_generator *gen, uint16_t len);
 int apf_gen_add_epktcopy_r1(struct apf_generator *gen);
 int apf_gen_add_edatacopy_r1(struct apf_generator *gen);
+
+/*
+ * APFv8 timer instructions (requires apf_version > APF_VERSION_61): arm or clear
+ * this interface's one-shot timer. Delay must be in [APF_TICKS_PER_SECOND,
+ * APF_TICKS_PER_DAY] and precision in [0, 6 * APF_TICKS_PER_HOUR] (out-of-range
+ * R0/R1 in settimer_r0_r1 aborts the run). Re-arming only pulls start/deadline
+ * earlier (call cleartimer first to push later); arm before allocate/transmit
+ * since a failed send aborts the run; timer runs must recompute all deadlines.
+ * apf_gen_add_settimer() loads delay/precision into R0/R1 (clobbering both).
+ */
+int apf_gen_add_settimer_r0_r1(struct apf_generator *gen);
+int apf_gen_add_settimer(struct apf_generator *gen, uint32_t delay_ticks,
+                         uint32_t precision_ticks);
+int apf_gen_add_cleartimer(struct apf_generator *gen);
 
 /* Terminal Verdict Instructions */
 int apf_gen_add_pass(struct apf_generator *gen);

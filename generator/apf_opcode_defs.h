@@ -26,15 +26,16 @@
  */
 #define MEMORY_ITEMS 16
 /* Upon program execution, some temporary memory slots are prefilled: */
-#define MEMORY_OFFSET_INTERNAL_STATE      7   /* Internal state bitmask */
-#define MEMORY_OFFSET_APF_VERSION         8   /* Initialized with apf_version() */
-#define MEMORY_OFFSET_FILTER_AGE_16384THS 9   /* Filter age in 1/16384 seconds */
-#define MEMORY_OFFSET_TX_BUF_OFFSET       10  /* Offset in tx_buf for next write */
-#define MEMORY_OFFSET_PROGRAM_SIZE        11  /* Size of program (in bytes) */
-#define MEMORY_OFFSET_DATA_SIZE           12  /* Total size of program + data (ram_len) */
-#define MEMORY_OFFSET_IPV4_HEADER_SIZE    13  /* 4*([ETH_HLEN]&15) */
-#define MEMORY_OFFSET_PACKET_SIZE         14  /* Size of packet in bytes */
-#define MEMORY_OFFSET_FILTER_AGE          15  /* Age since filter installed in seconds */
+#define MEMORY_OFFSET_CURRENT_TIME_16384THS 6  /* Current time in 1/16384 seconds (APFv8+) */
+#define MEMORY_OFFSET_INTERNAL_STATE        7  /* Internal state bitmask */
+#define MEMORY_OFFSET_APF_VERSION           8  /* Initialized with apf_version() */
+#define MEMORY_OFFSET_FILTER_AGE_16384THS   9  /* Filter age in 1/16384 seconds */
+#define MEMORY_OFFSET_TX_BUF_OFFSET         10 /* Offset in tx_buf for next write */
+#define MEMORY_OFFSET_PROGRAM_SIZE          11 /* Size of program (in bytes) */
+#define MEMORY_OFFSET_DATA_SIZE             12 /* Total size of program + data (ram_len) */
+#define MEMORY_OFFSET_IPV4_HEADER_SIZE      13 /* 4*([ETH_HLEN]&15) */
+#define MEMORY_OFFSET_PACKET_SIZE           14 /* Size of packet in bytes */
+#define MEMORY_OFFSET_FILTER_AGE            15 /* Age since filter installed in seconds */
 
 /* ---------------------------------------------------------------------------------------------- */
 
@@ -124,6 +125,34 @@
  *   Note: +10=44/64 for types 1/5 is an APFv6.1 bug (TCP csum is +16=50/70), fixed in APFvNEXT.
  */
 #define ALLOC_XMIT_OPCODE 28
+
+/* APFv8: Test a single bit in temporary memory slot m[0..7] and branch.
+ * Preserves R0 and R1.
+ *   Encoding: [JMBIT_OPCODE<<3 | jump_lf<<1 | R] [jump_offs (jump_lf B)] [u8 sb]
+ *   sb = (slot << 5) | bit   (slot in 0..7, bit in 0..31)
+ *   R=0: jump if bit is 0 (jnmbit);  R=1: jump if bit is 1 (jmbit).
+ */
+#define JMBIT_OPCODE 29
+
+/* APFv8: Compare temporary memory slot m[0..15] against R0 or a u8/be16/be32
+ * immediate and branch. Preserves R0 and R1.
+ *   Encoding: [JMEM_OPCODE<<3 | jump_lf<<1 | R] [jump_offs (jump_lf B)] [u8 ctrl] [y (val_lf B)]
+ *   ctrl = (slot << 4) | (op << 2) | val_lf
+ *     slot   (bits 4..7): m[0..15]
+ *     val_lf (bits 0..1): 0 -> R0 (0 B), 1 -> u8, 2 -> be16, 3 -> be32
+ *     op     (bits 2..3): EQ (0: jmeq/jmne), GT (1: jmgt/jmle),
+ *                         ANY (2: jmany/jmnone),
+ *                         LT_ALL (3: val_lf==0 -> jmlt/jmge; val_lf!=0 -> jmall/jmnall)
+ */
+#define JMEM_OPCODE       30
+#define APF_JMEM_EQ       0
+#define APF_JMEM_GT       1
+#define APF_JMEM_ANY      2
+#define APF_JMEM_LT_ALL   3
+#define APF_JMEM_VAL_R0   0
+#define APF_JMEM_VAL_U8   1
+#define APF_JMEM_VAL_BE16 2
+#define APF_JMEM_VAL_BE32 3
 
 /* Extended opcodes (copied from apf.h / apf_interpreter.c).
  * These all have an opcode of EXT_OPCODE and specify the actual opcode in the immediate field.
@@ -241,6 +270,23 @@
  */
 #define EXCEPTIONBUFFER_EXT_OPCODE 48
 
+/* APFv8: Allocate a writable output buffer for a packet injected to the host's
+ * receive path (apf_allocate_rx_buffer() / apf_transmit_rx_buffer()).
+ * R=0: register R0 specifies the length; R=1: length provided in u16 imm2.
+ * e.g. "allocate_rx R0" or "allocate_rx 54"
+ * On failure automatically executes 'pass 3'.
+ */
+#define ALLOCATE_RX_EXT_OPCODE 59
+
+/* APFv8: Arm (R=0) or clear (R=1) this interface's one-shot timer.
+ * R=0 (settimer): R0 = delay [1 s .. 1 day], R1 = precision [0 .. 6 h] in ticks.
+ *   If already armed, pulls start and deadline earlier (never pushes later;
+ *   call cleartimer first to push out). Out-of-range R0/R1 aborts the run.
+ * R=1 (cleartimer): cancel pending timer (R0 and R1 ignored).
+ * e.g. "settimer delay=r0, precision=r1", "cleartimer"
+ */
+#define SETTIMER_EXT_OPCODE 60
+
 /* next-nan only: next/ treats 61 as an unknown extended opcode.
  * Searches TLV chain [R0, min(R1, packet_len)) for the first TLV of type imm4.
  * R=0 (jtlvne): jump if not found or malformed; R=1 (jtlveq): jump if found.
@@ -290,5 +336,30 @@
 #define APF_SDA_CONFIG_RESERVED_MASK 0xF0u
 #define APF_SDA_SRV_ID_LEN           6u
 #define APF_SDA_NMI_LEN              6u
+
+/* APFv8: Register <-> memory-slot ALU operations across m[0..15].
+ * Each operation uses imm = BASE + slot (slot in 0..15); R selects R0/R1.
+ * 128..255 use 2-byte encoding (len_field=1); 256..319 use 3-byte (len_field=2).
+ */
+#define MEM_ALU_EXT_OPCODE_BASE    128
+#define ADD_R_M_EXT_OPCODE_BASE    128
+#define ADD_M_R_EXT_OPCODE_BASE    144
+#define SUB_R_M_EXT_OPCODE_BASE    160
+#define SUB_M_R_EXT_OPCODE_BASE    176
+#define OR_R_M_EXT_OPCODE_BASE     192
+#define OR_M_R_EXT_OPCODE_BASE     208
+#define ANDNOT_R_M_EXT_OPCODE_BASE 224
+#define ANDNOT_M_R_EXT_OPCODE_BASE 240
+#define MIN_R_M_EXT_OPCODE_BASE    256
+#define MIN_M_R_EXT_OPCODE_BASE    272
+#define MAX_R_M_EXT_OPCODE_BASE    288
+#define MAX_M_R_EXT_OPCODE_BASE    304
+#define MEM_ALU_EXT_OPCODE_END     320
+
+/* APFv8: Set (R=0, setbit) or clear (R=1, clrbit) a bit in m[0..15].
+ * Preserves R0 and R1. 3-byte encoding: imm = 512 + (slot << 5) + bit.
+ */
+#define MEMBIT_EXT_OPCODE_BASE 512
+#define MEMBIT_EXT_OPCODE_END  1024
 
 #endif /* APF_OPCODE_DEFS_H */

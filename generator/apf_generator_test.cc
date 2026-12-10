@@ -30,6 +30,8 @@
 namespace {
 
 constexpr uint32_t kDefaultRamLen = 4096;
+constexpr uint32_t kApfVersionV8 = 8000;
+constexpr uint32_t kApfVersionNext = 20261204;
 constexpr uint32_t kApfVersionNextNan = 20261204;
 
 struct ApfGeneratorDeleter {
@@ -3178,5 +3180,692 @@ TEST(ApfGeneratorTest, testJnansdaMatch) {
         ASSERT_NE(GenerateProgram(g.get(), &len), nullptr);
         EXPECT_EQ(apf_gen_add_jnansdaeq(g.get(), APF_LABEL_PASS, 0xFF, nullptr, 0, nullptr), -1);
         EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
+    }
+}
+
+TEST(ApfGeneratorTest, testApfV8AllocateRxAndTimer) {
+    static_assert(APF_MEM_CURRENT_TIME_16384THS == 6);
+    static_assert(APF_INTERNAL_STATE_TIMER == 2);
+    static_assert(APF_TICKS_PER_SECOND == 16384);
+    static_assert(APF_TICKS_PER_MINUTE == 60u * 16384u);
+    static_assert(APF_TICKS_PER_HOUR == 3600u * 16384u);
+    static_assert(APF_TICKS_PER_DAY == 86400u * 16384u);
+
+    // 1. allocate_rx, settimer_r0_r1, cleartimer, and convenience settimer(delay, precision)
+    {
+        auto gen = AllocGen(kApfVersionNext);
+        ASSERT_NE(gen, nullptr);
+        EXPECT_EQ(apf_gen_add_allocate_rx_r0(gen.get()), 0);
+        EXPECT_EQ(apf_gen_add_allocate_rx(gen.get(), 54), 0);
+        EXPECT_EQ(apf_gen_add_allocate_rx(gen.get(), 65535), 0);
+        EXPECT_EQ(apf_gen_add_settimer_r0_r1(gen.get()), 0);
+        EXPECT_EQ(apf_gen_add_cleartimer(gen.get()), 0);
+        EXPECT_EQ(apf_gen_add_settimer(gen.get(), APF_TICKS_PER_SECOND, 0), 0);
+        EXPECT_EQ(apf_gen_add_settimer(gen.get(), APF_TICKS_PER_DAY, 6u * APF_TICKS_PER_HOUR), 0);
+        EXPECT_EQ(apf_gen_add_ldm(gen.get(), APF_REG_R0, APF_MEM_CURRENT_TIME_16384THS), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        ASSERT_EQ(len, 41u);
+        EXPECT_EQ(len, apf_gen_get_program_len(gen.get()));
+
+        // Raw bytes after 7B prologue:
+        // offset 7:  allocate_rx r0 -> 0xAA, 59(0x3B)
+        // offset 9:  allocate_rx 54 -> 0xAB, 59(0x3B), 0x00, 0x36
+        // offset 13: allocate_rx 65535 -> 0xAB, 59(0x3B), 0xFF, 0xFF
+        // offset 17: settimer -> 0xAA, 60(0x3C)
+        // offset 19: cleartimer -> 0xAB, 60(0x3C)
+        const uint8_t expected_prefix[] = {
+            0xAA, 0x3B, 0xAB, 0x3B, 0x00, 0x36, 0xAB, 0x3B, 0xFF, 0xFF, 0xAA, 0x3C, 0xAB, 0x3C,
+        };
+        ASSERT_GE(len, 7u + sizeof(expected_prefix));
+        EXPECT_EQ(memcmp(buf.get() + 7, expected_prefix, sizeof(expected_prefix)), 0);
+
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4031",
+                      "7: allocate_rx r0",
+                      "9: allocate_rx 54",
+                      "13: allocate_rx 65535",
+                      "17: settimer    delay=r0, precision=r1",
+                      "19: cleartimer",
+                      "21: li          r0, 16384",
+                      "24: li          r1, 0",
+                      "25: settimer    delay=r0, precision=r1",
+                      "27: li          r0, 1415577600",
+                      "32: li          r1, 353894400",
+                      "37: settimer    delay=r0, precision=r1",
+                      "39: ldm         r0, m[6]",
+                  }));
+    }
+
+    // 2. Version 8000 accepted; APFv6.1 (6100) rejected for all 5 functions
+    {
+        auto gen8 = AllocGen(kApfVersionV8);
+        ASSERT_NE(gen8, nullptr);
+        EXPECT_EQ(apf_gen_add_allocate_rx_r0(gen8.get()), 0);
+        EXPECT_EQ(apf_gen_add_allocate_rx(gen8.get(), 128), 0);
+        EXPECT_EQ(apf_gen_add_settimer(gen8.get(), APF_TICKS_PER_MINUTE, APF_TICKS_PER_SECOND), 0);
+        EXPECT_EQ(apf_gen_add_cleartimer(gen8.get()), 0);
+        size_t len = 0;
+        EXPECT_NE(GenerateProgram(gen8.get(), &len), nullptr);
+
+        auto check_v61_rejected = [](auto fn) {
+            auto g = AllocGen(APF_VERSION_61);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(fn(g.get()), -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 0u);
+        };
+        check_v61_rejected([](struct apf_generator *g) { return apf_gen_add_allocate_rx_r0(g); });
+        check_v61_rejected([](struct apf_generator *g) { return apf_gen_add_allocate_rx(g, 64); });
+        check_v61_rejected([](struct apf_generator *g) { return apf_gen_add_settimer_r0_r1(g); });
+        check_v61_rejected([](struct apf_generator *g) {
+            return apf_gen_add_settimer(g, APF_TICKS_PER_SECOND, 0);
+        });
+        check_v61_rejected([](struct apf_generator *g) { return apf_gen_add_cleartimer(g); });
+    }
+
+    // 3. Invalid arguments, NULL gen, timer range checks, and sticky error latching
+    {
+        EXPECT_EQ(apf_gen_add_allocate_rx_r0(nullptr), -1);
+        EXPECT_EQ(apf_gen_add_allocate_rx(nullptr, 64), -1);
+        EXPECT_EQ(apf_gen_add_settimer_r0_r1(nullptr), -1);
+        EXPECT_EQ(apf_gen_add_settimer(nullptr, APF_TICKS_PER_SECOND, 0), -1);
+        EXPECT_EQ(apf_gen_add_cleartimer(nullptr), -1);
+
+        auto check_invalid = [&](auto fn) {
+            auto g = AllocGen(kApfVersionNext);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            EXPECT_EQ(fn(g.get()), -1);
+            size_t err_idx = 99;
+            EXPECT_EQ(apf_gen_get_error(g.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(err_idx, 1u);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 1u);
+            size_t len = 0;
+            EXPECT_EQ(GenerateProgram(g.get(), &len), nullptr);
+        };
+        check_invalid([](struct apf_generator *g) { return apf_gen_add_allocate_rx(g, 0); });
+        check_invalid([](struct apf_generator *g) { return apf_gen_add_settimer(g, 0, 0); });
+        check_invalid([](struct apf_generator *g) {
+            return apf_gen_add_settimer(g, APF_TICKS_PER_SECOND - 1, 0);
+        });
+        check_invalid([](struct apf_generator *g) {
+            return apf_gen_add_settimer(g, APF_TICKS_PER_DAY + 1, 0);
+        });
+        check_invalid([](struct apf_generator *g) {
+            return apf_gen_add_settimer(g, UINT32_MAX, 0);
+        });
+        check_invalid([](struct apf_generator *g) {
+            return apf_gen_add_settimer(g, APF_TICKS_PER_SECOND, 6u * APF_TICKS_PER_HOUR + 1);
+        });
+        check_invalid([](struct apf_generator *g) {
+            return apf_gen_add_settimer(g, APF_TICKS_PER_SECOND, UINT32_MAX);
+        });
+    }
+
+    // 4. ALREADY_GENERATED takes precedence over unsupported version or invalid args
+    {
+        auto check_already_gen = [](auto fn) {
+            auto g = AllocGen(APF_VERSION_61);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            size_t len = 0;
+            ASSERT_NE(GenerateProgram(g.get(), &len), nullptr);
+            EXPECT_EQ(fn(g.get()), -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
+        };
+        check_already_gen([](struct apf_generator *g) { return apf_gen_add_allocate_rx_r0(g); });
+        check_already_gen([](struct apf_generator *g) { return apf_gen_add_allocate_rx(g, 0); });
+        check_already_gen([](struct apf_generator *g) { return apf_gen_add_settimer_r0_r1(g); });
+        check_already_gen([](struct apf_generator *g) { return apf_gen_add_settimer(g, 0, 0); });
+        check_already_gen([](struct apf_generator *g) { return apf_gen_add_cleartimer(g); });
+    }
+}
+
+TEST(ApfGeneratorTest, testApfV8Jmbit) {
+    // 1. Exact raw bytecode (including 0-byte jump offset to PASS) and disassembly
+    {
+        auto gen = AllocGen(kApfVersionNext);
+        ASSERT_NE(gen, nullptr);
+        EXPECT_EQ(apf_gen_add_jmbit(gen.get(), APF_MEM_INTERNAL_STATE, 1, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jnmbit(gen.get(), 0, 31, APF_LABEL_PASS), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        ASSERT_EQ(len, 12u);
+        // jmbit m[7], 1, DROP: [(29<<3)|(1<<1)|1 = 0xEB, offs=3, sb=0xE1]
+        // jnmbit m[0], 31, PASS: [(29<<3)|(0<<1)|0 = 0xE8, sb=0x1F] (len_field=0)
+        const uint8_t expected[] = {0xEB, 0x03, 0xE1, 0xE8, 0x1F};
+        EXPECT_EQ(memcmp(buf.get() + 7, expected, sizeof(expected)), 0);
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4060",
+                      "7: jmbit       m[7], 1, DROP",
+                      "10: jnmbit      m[0], 31, PASS",
+                  }));
+    }
+
+    // 2. All 8 slots (0..7), forward label, counter targets, and 4B backward jump
+    {
+        auto gen = AllocGen(kApfVersionV8);
+        ASSERT_NE(gen, nullptr);
+        const apf_label lbl_loop = apf_gen_alloc_label(gen.get());
+        const apf_label lbl_done = apf_gen_alloc_label(gen.get());
+        ASSERT_NE(lbl_loop.id, APF_LABEL_INVALID.id);
+        ASSERT_NE(lbl_done.id, APF_LABEL_INVALID.id);
+
+        EXPECT_EQ(apf_gen_define_label(gen.get(), lbl_loop), 0);
+        EXPECT_EQ(apf_gen_add_jmbit(gen.get(), 0, 0, lbl_done), 0);
+        EXPECT_EQ(apf_gen_add_jnmbit(gen.get(), APF_MEM_CURRENT_TIME_16384THS, 15,
+                                     apf_gen_cnt_pass_label(7)),
+                  0);
+        EXPECT_EQ(apf_gen_add_jmbit(gen.get(), 3, 16, apf_gen_cnt_drop_label(8)), 0);
+        EXPECT_EQ(apf_gen_add_jnmbit(gen.get(), 7, 31, lbl_loop), 0);
+        EXPECT_EQ(apf_gen_define_label(gen.get(), lbl_done), 0);
+        EXPECT_EQ(apf_gen_add_drop(gen.get()), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        // 7B prologue + 3*3B near jumps + 6B backward jump + 1B drop = 23B
+        ASSERT_EQ(len, 23u);
+        // Backward jnmbit at offset 16: header=(29<<3)|(3<<1)|0=0xEE, target=7-22=-15=0xFFFFFFF1,
+        // sb=(7<<5)|31=0xFF
+        const uint8_t expected_back[] = {0xEE, 0xFF, 0xFF, 0xFF, 0xF1, 0xFF};
+        EXPECT_EQ(memcmp(buf.get() + 16, expected_back, sizeof(expected_back)), 0);
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4041",
+                      "7: jmbit       m[0], 0, 22",
+                      "10: jnmbit      m[6], 15, cnt_and_pass[cnt=7]",
+                      "13: jmbit       m[3], 16, cnt_and_drop[cnt=8]",
+                      "16: jnmbit      m[7], 31, 7",
+                      "22: drop",
+                  }));
+    }
+
+    // 3. 2-byte forward jump (4B insn) and 4-byte forward jump (6B insn)
+    {
+        auto gen2 = AllocGen(kApfVersionNext);
+        ASSERT_NE(gen2, nullptr);
+        const std::vector<uint8_t> pad300(300, 0x33);
+        EXPECT_EQ(apf_gen_add_jmbit(gen2.get(), 5, 2, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jbsne(gen2.get(), APF_LABEL_DROP, pad300.data(),
+                                    static_cast<uint16_t>(pad300.size())),
+                  0);
+        size_t len2 = 0;
+        auto buf2 = GenerateProgram(gen2.get(), &len2);
+        ASSERT_NE(buf2, nullptr);
+        ASSERT_GE(len2, 11u);
+        EXPECT_EQ(buf2.get()[7], (29u << 3) | (2u << 1) | 1u);  // len_field=2, R=1
+        EXPECT_EQ(buf2.get()[10], (5u << 5) | 2u);
+        const auto disas2 = DisassembleProgram(buf2.get(), len2);
+        ASSERT_GE(disas2.size(), 3u);
+        EXPECT_EQ(disas2[2], "7: jmbit       m[5], 2, PASS");
+
+        auto gen4 = AllocGen(kApfVersionNext, 131072);
+        ASSERT_NE(gen4, nullptr);
+        const std::vector<uint8_t> chunk(2047, 0x44);
+        EXPECT_EQ(apf_gen_add_jnmbit(gen4.get(), 4, 20, APF_LABEL_PASS), 0);
+        for (int i = 0; i < 33; i++) {
+            EXPECT_EQ(apf_gen_add_jbsne(gen4.get(), APF_LABEL_DROP, chunk.data(), 2047), 0);
+        }
+        size_t len4 = 0;
+        auto buf4 = GenerateProgram(gen4.get(), &len4);
+        ASSERT_NE(buf4, nullptr);
+        ASSERT_GE(len4, 13u);
+        EXPECT_EQ(buf4.get()[7], (29u << 3) | (3u << 1) | 0u);  // len_field=3, R=0
+        EXPECT_EQ(buf4.get()[12], (4u << 5) | 20u);
+        const auto disas4 = DisassembleProgram(buf4.get(), len4);
+        ASSERT_GE(disas4.size(), 3u);
+        EXPECT_EQ(disas4[2], "7: jnmbit      m[4], 20, PASS");
+    }
+
+    // 4. Version guard, argument checks, sticky errors, and ALREADY_GENERATED precedence
+    {
+        EXPECT_EQ(apf_gen_add_jmbit(nullptr, 0, 0, APF_LABEL_PASS), -1);
+        EXPECT_EQ(apf_gen_add_jnmbit(nullptr, 0, 0, APF_LABEL_PASS), -1);
+
+        auto gen_v61 = AllocGen(APF_VERSION_61);
+        ASSERT_NE(gen_v61, nullptr);
+        EXPECT_EQ(apf_gen_add_jmbit(gen_v61.get(), 0, 0, APF_LABEL_DROP), -1);
+        EXPECT_EQ(apf_gen_get_error(gen_v61.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+
+        auto check_bad = [&](auto fn) {
+            auto g = AllocGen(kApfVersionNext);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            EXPECT_EQ(fn(g.get()), -1);
+            size_t err_idx = 99;
+            EXPECT_EQ(apf_gen_get_error(g.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(err_idx, 1u);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 1u);
+        };
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmbit(g, APF_MEM_APF_VERSION, 0, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jnmbit(g, APF_MEM_FILTER_AGE, 0, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmbit(g, 0, 32, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jnmbit(g, 0, 255, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmbit(g, 0, 0, APF_LABEL_INVALID);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jnmbit(g, 0, 0, apf_label{12});
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jnmbit(g, 0, 0, apf_label{-100});
+        });
+
+        auto gen_done = AllocGen(APF_VERSION_61);
+        ASSERT_NE(gen_done, nullptr);
+        EXPECT_EQ(apf_gen_add_pass(gen_done.get()), 0);
+        size_t len = 0;
+        ASSERT_NE(GenerateProgram(gen_done.get(), &len), nullptr);
+        EXPECT_EQ(apf_gen_add_jmbit(gen_done.get(), 15, 99, APF_LABEL_INVALID), -1);
+        EXPECT_EQ(apf_gen_get_error(gen_done.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
+    }
+}
+
+TEST(ApfGeneratorTest, testApfV8Jmem) {
+    // 1. Exact raw bytecode matching ApfV8GeneratorTest.testJmemOpcodeEncoding
+    {
+        auto gen = AllocGen(kApfVersionNext);
+        ASSERT_NE(gen, nullptr);
+        EXPECT_EQ(apf_gen_add_jmeq(gen.get(), 0, 0, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmne(gen.get(), 1, 42, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmgt(gen.get(), APF_MEM_FILTER_AGE, 1000, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmlt(gen.get(), APF_MEM_PACKET_SIZE, 256, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmge(gen.get(), APF_MEM_FILTER_AGE_16384THS, 0x10001u,
+                                   APF_LABEL_DROP),
+                  0);
+        EXPECT_EQ(apf_gen_add_jmlt_r0(gen.get(), APF_MEM_PACKET_SIZE, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmge_r0(gen.get(), APF_MEM_PACKET_SIZE, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmany(gen.get(), APF_MEM_INTERNAL_STATE, 0x2u, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmnone(gen.get(), 2, 0xFF00u, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmall(gen.get(), 5, 0x80004400u, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmnall(gen.get(), APF_MEM_INTERNAL_STATE, 0x3u, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmne_r0(gen.get(), APF_MEM_APF_VERSION, APF_LABEL_PASS), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        ASSERT_EQ(len, 59u);  // 7B prologue + 52B body
+        const uint8_t expected[] = {
+            0xF3, 49, 0x01, 0x00,
+            0xF2, 44, 0x11, 42,
+            0xF3, 40, 0xF6, 0x03, 0xE8,
+            0xF2, 35, 0xE5, 0xFF,
+            0xF3, 29, 0x97, 0x00, 0x01, 0x00, 0x00,
+            0xF3, 25, 0xEC,
+            0xF2, 23, 0xEC,
+            0xF3, 19, 0x79, 0x02,
+            0xF2, 13, 0x2A, 0xFF, 0x00,
+            0xF3, 7,  0x5F, 0x80, 0x00, 0x44, 0x00,
+            0xF2, 3,  0x7D, 0x03,
+            0xF0, 0x80,  // len_field=0 (target offset 0 -> PASS)
+        };
+        EXPECT_EQ(memcmp(buf.get() + 7, expected, sizeof(expected)), 0);
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4013",
+                      "7: jmeq        m[0], 0, DROP",
+                      "11: jmne        m[1], 42, PASS",
+                      "15: jmgt        m[15], 1000, DROP",
+                      "20: jmle        m[14], 255, PASS",
+                      "24: jmgt        m[9], 65536, DROP",
+                      "31: jmlt        m[14], r0, PASS",
+                      "34: jmge        m[14], r0, DROP",
+                      "37: jmany       m[7], 0x2, DROP",
+                      "41: jmnone      m[2], 0xff00, PASS",
+                      "46: jmall       m[5], 0x80004400, DROP",
+                      "53: jmnall      m[7], 0x3, DROP",
+                      "57: jmne        m[8], r0, PASS",
+                  }));
+    }
+
+    // 2. Remaining R0 variants, u8/be16/be32 boundaries, jmlt/jmge lowering, and 4B backward jump
+    {
+        auto gen = AllocGen(kApfVersionV8);
+        ASSERT_NE(gen, nullptr);
+        const apf_label lbl_loop = apf_gen_alloc_label(gen.get());
+        ASSERT_NE(lbl_loop.id, APF_LABEL_INVALID.id);
+
+        EXPECT_EQ(apf_gen_define_label(gen.get(), lbl_loop), 0);
+        EXPECT_EQ(apf_gen_add_jmeq_r0(gen.get(), 0, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmgt_r0(gen.get(), 1, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmle_r0(gen.get(), 2, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmany_r0(gen.get(), 3, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmnone_r0(gen.get(), 4, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmle(gen.get(), 5, 0xFFFFu, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmlt(gen.get(), 6, 1u, APF_LABEL_DROP), 0);
+        EXPECT_EQ(apf_gen_add_jmge(gen.get(), 7, 0x10000u, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmlt(gen.get(), 8, UINT32_MAX, apf_gen_cnt_drop_label(9)), 0);
+        EXPECT_EQ(apf_gen_add_jmany(gen.get(), 9, 0u, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jmall(gen.get(), 10, 0u, lbl_loop), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4006",
+                      "7: jmeq        m[0], r0, DROP",
+                      "10: jmgt        m[1], r0, PASS",
+                      "13: jmle        m[2], r0, DROP",
+                      "16: jmany       m[3], r0, PASS",
+                      "19: jmnone      m[4], r0, DROP",
+                      "22: jmle        m[5], 65535, PASS",
+                      "27: jmle        m[6], 0, DROP",
+                      "31: jmgt        m[7], 65535, PASS",
+                      "36: jmle        m[8], 4294967294, cnt_and_drop[cnt=9]",
+                      "43: jmany       m[9], 0x0, PASS",
+                      "47: jmall       m[10], 0x0, 7",
+                  }));
+    }
+
+    // 3. 0-byte jump offset for immediate JMEM, 2-byte forward jump, and 4-byte forward jump
+    {
+        // 0-byte jump offset (jump_lf = 0) with 4-byte immediate (val_lf = 3) -> 6 bytes
+        auto gen0 = AllocGen(kApfVersionNext);
+        ASSERT_NE(gen0, nullptr);
+        EXPECT_EQ(apf_gen_add_jmeq(gen0.get(), 0, 0x12345678u, APF_LABEL_PASS), 0);
+        size_t len0 = 0;
+        auto buf0 = GenerateProgram(gen0.get(), &len0);
+        ASSERT_NE(buf0, nullptr);
+        ASSERT_EQ(len0, 13u);
+        const uint8_t expected0[] = {0xF1, 0x03, 0x12, 0x34, 0x56, 0x78};
+        EXPECT_EQ(memcmp(buf0.get() + 7, expected0, sizeof(expected0)), 0);
+        EXPECT_EQ(DisassembleProgram(buf0.get(), len0),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4059",
+                      "7: jmeq        m[0], 305419896, PASS",
+                  }));
+
+        auto gen2 = AllocGen(kApfVersionNext);
+        ASSERT_NE(gen2, nullptr);
+        const std::vector<uint8_t> pad300(300, 0x55);
+        EXPECT_EQ(apf_gen_add_jmeq(gen2.get(), 12, 0x1234u, APF_LABEL_PASS), 0);
+        EXPECT_EQ(apf_gen_add_jbsne(gen2.get(), APF_LABEL_DROP, pad300.data(),
+                                    static_cast<uint16_t>(pad300.size())),
+                  0);
+        size_t len2 = 0;
+        auto buf2 = GenerateProgram(gen2.get(), &len2);
+        ASSERT_NE(buf2, nullptr);
+        ASSERT_GE(len2, 13u);
+        EXPECT_EQ(buf2.get()[7], (30u << 3) | (2u << 1) | 1u);  // len_field=2, R=1
+        EXPECT_EQ(buf2.get()[10], (12u << 4) | (0u << 2) | 2u);
+        EXPECT_EQ(buf2.get()[11], 0x12u);
+        EXPECT_EQ(buf2.get()[12], 0x34u);
+        const auto disas2 = DisassembleProgram(buf2.get(), len2);
+        ASSERT_GE(disas2.size(), 3u);
+        EXPECT_EQ(disas2[2], "7: jmeq        m[12], 4660, PASS");
+
+        auto gen4 = AllocGen(kApfVersionNext, 131072);
+        ASSERT_NE(gen4, nullptr);
+        const std::vector<uint8_t> chunk(2047, 0x66);
+        EXPECT_EQ(apf_gen_add_jmne_r0(gen4.get(), 15, APF_LABEL_PASS), 0);
+        for (int i = 0; i < 33; i++) {
+            EXPECT_EQ(apf_gen_add_jbsne(gen4.get(), APF_LABEL_DROP, chunk.data(), 2047), 0);
+        }
+        size_t len4 = 0;
+        auto buf4 = GenerateProgram(gen4.get(), &len4);
+        ASSERT_NE(buf4, nullptr);
+        ASSERT_GE(len4, 13u);
+        EXPECT_EQ(buf4.get()[7], (30u << 3) | (3u << 1) | 0u);  // len_field=3, R=0
+        EXPECT_EQ(buf4.get()[12], (15u << 4) | (0u << 2) | 0u);
+        const auto disas4 = DisassembleProgram(buf4.get(), len4);
+        ASSERT_GE(disas4.size(), 3u);
+        EXPECT_EQ(disas4[2], "7: jmne        m[15], r0, PASS");
+    }
+
+    // 4. Version guard, argument validation, sticky errors, and ALREADY_GENERATED precedence
+    {
+        EXPECT_EQ(apf_gen_add_jmeq(nullptr, 0, 0, APF_LABEL_PASS), -1);
+        EXPECT_EQ(apf_gen_add_jmeq_r0(nullptr, 0, APF_LABEL_PASS), -1);
+        EXPECT_EQ(apf_gen_add_jmlt(nullptr, 0, 1, APF_LABEL_PASS), -1);
+        EXPECT_EQ(apf_gen_add_jmge(nullptr, 0, 1, APF_LABEL_PASS), -1);
+
+        auto check_v61 = [](auto fn) {
+            auto g = AllocGen(APF_VERSION_61);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(fn(g.get()), -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 0u);
+        };
+        check_v61([](struct apf_generator *g) {
+            return apf_gen_add_jmeq(g, 0, 0, APF_LABEL_DROP);
+        });
+        check_v61([](struct apf_generator *g) {
+            return apf_gen_add_jmlt_r0(g, 0, APF_LABEL_DROP);
+        });
+        check_v61([](struct apf_generator *g) {
+            return apf_gen_add_jmlt(g, 0, 1, APF_LABEL_DROP);
+        });
+        check_v61([](struct apf_generator *g) {
+            return apf_gen_add_jmge(g, 0, 1, APF_LABEL_DROP);
+        });
+
+        auto check_bad = [&](auto fn) {
+            auto g = AllocGen(kApfVersionNext);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            EXPECT_EQ(fn(g.get()), -1);
+            size_t err_idx = 99;
+            EXPECT_EQ(apf_gen_get_error(g.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(err_idx, 1u);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 1u);
+        };
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmeq(g, 16, 0, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmne_r0(g, 16, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmlt(g, 0, 0, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmge(g, 0, 0, APF_LABEL_DROP);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmall(g, 0, 1, APF_LABEL_INVALID);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmany_r0(g, 0, apf_label{12});
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_jmany_r0(g, 0, apf_label{-100});
+        });
+
+        auto check_already_gen = [](auto fn) {
+            auto g = AllocGen(APF_VERSION_61);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            size_t len = 0;
+            ASSERT_NE(GenerateProgram(g.get(), &len), nullptr);
+            EXPECT_EQ(fn(g.get()), -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
+        };
+        check_already_gen([](struct apf_generator *g) {
+            return apf_gen_add_jmeq(g, 99, 0, APF_LABEL_INVALID);
+        });
+        check_already_gen([](struct apf_generator *g) {
+            return apf_gen_add_jmeq_r0(g, 99, APF_LABEL_INVALID);
+        });
+        check_already_gen([](struct apf_generator *g) {
+            return apf_gen_add_jmlt(g, 0, 0, APF_LABEL_DROP);
+        });
+        check_already_gen([](struct apf_generator *g) {
+            return apf_gen_add_jmge(g, 0, 0, APF_LABEL_DROP);
+        });
+    }
+}
+
+TEST(ApfGeneratorTest, testApfV8MemAluAndMembit) {
+    // 1. All 12 MEM_ALU ops matching ApfV8GeneratorTest.testMemAluOpcodeEncoding
+    {
+        auto gen = AllocGen(kApfVersionNext);
+        ASSERT_NE(gen, nullptr);
+        EXPECT_EQ(apf_gen_add_add_from_mem(gen.get(), APF_REG_R0, APF_MEM_CURRENT_TIME_16384THS),
+                  0);
+        EXPECT_EQ(apf_gen_add_add_to_mem(gen.get(), APF_REG_R1, APF_MEM_TX_BUF_OFFSET), 0);
+        EXPECT_EQ(apf_gen_add_sub_from_mem(gen.get(), APF_REG_R1, APF_MEM_CURRENT_TIME_16384THS),
+                  0);
+        EXPECT_EQ(apf_gen_add_sub_to_mem(gen.get(), APF_REG_R0, 0), 0);
+        EXPECT_EQ(apf_gen_add_or_from_mem(gen.get(), APF_REG_R0, 1), 0);
+        EXPECT_EQ(apf_gen_add_or_to_mem(gen.get(), APF_REG_R1, 2), 0);
+        EXPECT_EQ(apf_gen_add_andnot_from_mem(gen.get(), APF_REG_R0, 3), 0);
+        EXPECT_EQ(apf_gen_add_andnot_to_mem(gen.get(), APF_REG_R1, 4), 0);
+        EXPECT_EQ(apf_gen_add_min_from_mem(gen.get(), APF_REG_R0, 0), 0);
+        EXPECT_EQ(apf_gen_add_min_to_mem(gen.get(), APF_REG_R1, APF_MEM_FILTER_AGE), 0);
+        EXPECT_EQ(apf_gen_add_max_from_mem(gen.get(), APF_REG_R1, 5), 0);
+        EXPECT_EQ(apf_gen_add_max_to_mem(gen.get(), APF_REG_R0, APF_MEM_PACKET_SIZE), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        ASSERT_EQ(len, 35u);  // 7B prologue + 8*2B + 4*3B = 35B
+        const uint8_t expected[] = {
+            0xAA, 128 + 6,
+            0xAB, 144 + 10,
+            0xAB, 160 + 6,
+            0xAA, 176 + 0,
+            0xAA, 192 + 1,
+            0xAB, 208 + 2,
+            0xAA, 224 + 3,
+            0xAB, 240 + 4,
+            0xAC, 0x01, 0x00,
+            0xAD, 0x01, 272 + 15 - 256,
+            0xAD, 0x01, 288 + 5 - 256,
+            0xAC, 0x01, 304 + 14 - 256,
+        };
+        EXPECT_EQ(memcmp(buf.get() + 7, expected, sizeof(expected)), 0);
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4037",
+                      "7: add         r0, m[6]",
+                      "9: add         m[10], r1",
+                      "11: sub         r1, m[6]",
+                      "13: sub         m[0], r0",
+                      "15: or          r0, m[1]",
+                      "17: or          m[2], r1",
+                      "19: andnot      r0, m[3]",
+                      "21: andnot      m[4], r1",
+                      "23: min         r0, m[0]",
+                      "26: min         m[15], r1",
+                      "29: max         r1, m[5]",
+                      "32: max         m[14], r0",
+                  }));
+    }
+
+    // 2. MEMBIT (setbit/clrbit) matching ApfV8GeneratorTest.testMembitOpcodeEncoding
+    {
+        auto gen = AllocGen(kApfVersionV8);
+        ASSERT_NE(gen, nullptr);
+        EXPECT_EQ(apf_gen_add_setbit(gen.get(), 0, 0), 0);
+        EXPECT_EQ(apf_gen_add_clrbit(gen.get(), APF_MEM_INTERNAL_STATE, 31), 0);
+        EXPECT_EQ(apf_gen_add_setbit(gen.get(), 3, 17), 0);
+        EXPECT_EQ(apf_gen_add_clrbit(gen.get(), APF_MEM_FILTER_AGE, 31), 0);
+
+        size_t len = 0;
+        auto buf = GenerateProgram(gen.get(), &len);
+        ASSERT_NE(buf, nullptr);
+        ASSERT_EQ(len, 19u);  // 7B prologue + 4*3B
+        const uint8_t expected[] = {
+            0xAC, 0x02, 0x00,
+            0xAD, 0x02, 0xFF,
+            0xAC, 0x02, 0x71,
+            0xAD, 0x03, 0xFF,
+        };
+        EXPECT_EQ(memcmp(buf.get() + 7, expected, sizeof(expected)), 0);
+        EXPECT_EQ(DisassembleProgram(buf.get(), len),
+                  (std::vector<std::string>{
+                      "0: data        0,",
+                      "3: debugbuf    size=4053",
+                      "7: setbit      m[0], 0",
+                      "10: clrbit      m[7], 31",
+                      "13: setbit      m[3], 17",
+                      "16: clrbit      m[15], 31",
+                  }));
+    }
+
+    // 3. Version guard, argument validation, sticky errors, and ALREADY_GENERATED precedence
+    {
+        EXPECT_EQ(apf_gen_add_add_from_mem(nullptr, APF_REG_R0, 0), -1);
+        EXPECT_EQ(apf_gen_add_setbit(nullptr, 0, 0), -1);
+        EXPECT_EQ(apf_gen_add_clrbit(nullptr, 0, 0), -1);
+
+        auto check_v61 = [](auto fn) {
+            auto g = AllocGen(APF_VERSION_61);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(fn(g.get()), -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 0u);
+        };
+        check_v61([](struct apf_generator *g) {
+            return apf_gen_add_add_from_mem(g, APF_REG_R0, 0);
+        });
+        check_v61([](struct apf_generator *g) {
+            return apf_gen_add_max_to_mem(g, APF_REG_R1, 0);
+        });
+        check_v61([](struct apf_generator *g) { return apf_gen_add_setbit(g, 0, 0); });
+        check_v61([](struct apf_generator *g) { return apf_gen_add_clrbit(g, 0, 0); });
+
+        auto check_bad = [&](auto fn) {
+            auto g = AllocGen(kApfVersionNext);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            EXPECT_EQ(fn(g.get()), -1);
+            size_t err_idx = 99;
+            EXPECT_EQ(apf_gen_get_error(g.get(), &err_idx), APF_GEN_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(err_idx, 1u);
+            EXPECT_EQ(apf_gen_get_insn_count(g.get()), 1u);
+        };
+        check_bad([](struct apf_generator *g) {
+            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): intentional invalid register
+            return apf_gen_add_add_from_mem(g, static_cast<enum apf_register>(2), 0);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_sub_to_mem(g, APF_REG_R0, 16);
+        });
+        check_bad([](struct apf_generator *g) {
+            return apf_gen_add_min_from_mem(g, APF_REG_R1, 255);
+        });
+        check_bad([](struct apf_generator *g) { return apf_gen_add_setbit(g, 16, 0); });
+        check_bad([](struct apf_generator *g) { return apf_gen_add_clrbit(g, 0, 32); });
+        check_bad([](struct apf_generator *g) { return apf_gen_add_setbit(g, 15, 255); });
+
+        auto check_already_gen = [](auto fn) {
+            auto g = AllocGen(APF_VERSION_61);
+            ASSERT_NE(g, nullptr);
+            EXPECT_EQ(apf_gen_add_pass(g.get()), 0);
+            size_t len = 0;
+            ASSERT_NE(GenerateProgram(g.get(), &len), nullptr);
+            EXPECT_EQ(fn(g.get()), -1);
+            EXPECT_EQ(apf_gen_get_error(g.get(), nullptr), APF_GEN_ERR_ALREADY_GENERATED);
+        };
+        check_already_gen([](struct apf_generator *g) {
+            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): intentional invalid register
+            return apf_gen_add_add_from_mem(g, static_cast<enum apf_register>(2), 99);
+        });
+        check_already_gen([](struct apf_generator *g) { return apf_gen_add_setbit(g, 99, 99); });
     }
 }
