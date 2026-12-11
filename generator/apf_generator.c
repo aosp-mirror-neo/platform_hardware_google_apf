@@ -26,6 +26,9 @@
 #define PROLOGUE_INSN_COUNT 2
 #define MIN_APF_RAM_LEN 1024u
 #define SYSTEM_COUNTER_COUNT 6u
+#define JMBIT_MAX_SLOT 7u
+#define MEM_BIT_MAX 31u
+#define MAX_TIMER_PRECISION_TICKS (6u * APF_TICKS_PER_HOUR)
 
 /*
  * Internal representation of a single APF instruction prior to bytecode
@@ -360,6 +363,46 @@ static int apf_gen_add_branch_insn(struct apf_generator *gen, uint8_t opcode,
     return 0;
 }
 
+static bool supports_post_v61_opcodes(const struct apf_generator *gen) {
+    return gen->version > APF_VERSION_61;
+}
+
+static bool supports_nan_opcodes(const struct apf_generator *gen) {
+    /* apf_version alone cannot distinguish next-nan/ from mainline next/. */
+    return supports_post_v61_opcodes(gen);
+}
+
+static int apf_gen_add_branch_extra_insn(struct apf_generator *gen, uint8_t opcode,
+                                         enum apf_register reg, bool has_imm, uint32_t imm,
+                                         apf_label tgt_label, const uint8_t *extra_data,
+                                         uint32_t extra_len) {
+    uint8_t *extra = malloc(extra_len);
+    if (!extra) {
+        return apf_gen_fail_with(gen, APF_GEN_ERR_OUT_OF_MEMORY);
+    }
+    memcpy(extra, extra_data, extra_len);
+
+    struct apf_instruction *insn = apf_gen_add_insn(gen, opcode, (uint8_t)reg);
+    if (!insn) {
+        free(extra);
+        return -1;
+    }
+    insn->has_imm = has_imm;
+    insn->imm = imm;
+    insn->has_target = true;
+    insn->target_label = tgt_label.id;
+    insn->extra_bytes = extra;
+    insn->extra_len = extra_len;
+    return 0;
+}
+
+static uint8_t *emit_be_uint(uint8_t *ptr, uint32_t val, uint8_t len) {
+    for (int i = (int)len - 1; i >= 0; i--) {
+        *ptr++ = (uint8_t)((val >> (i * 8)) & 0xFF);
+    }
+    return ptr;
+}
+
 /*
  * -------------------------------------------------------------------------
  * Packet Load Instructions
@@ -567,11 +610,12 @@ int apf_gen_add_jbseq_multi(struct apf_generator *gen, apf_label tgt_label,
 
 /*
  * Helper to find or append a byte sequence in the leading JMPDATA instruction.
- * When count_by_two is true (for speculative JBSPTRMATCH placement, whose
- * 1-byte pointer encodes offset / 2), offsets step by 2 bytes (0, 2, ..., 510)
- * and capacity overflows return -1 without latching an error so the caller can
- * fall back to LI + JBSMATCH. When false (for PKTDATACOPY/EDATACOPY), offsets
- * step by 1 byte and exceeding 65535 bytes latches APF_GEN_ERR_DATA_OVERFLOW.
+ * When count_by_two is true (for JBSPTRMATCH pattern placement and JNANSDAMATCH
+ * NMI placement, whose 1-byte pointer encodes offset / 2), offsets step by 2
+ * bytes (0, 2, ..., 510) and capacity overflows return -1 without latching an
+ * error so the caller can fall back to LI + JBSMATCH or latch DATA_OVERFLOW.
+ * When false (for PKTDATACOPY/EDATACOPY), offsets step by 1 byte and exceeding
+ * 65535 bytes latches APF_GEN_ERR_DATA_OVERFLOW.
  */
 static int find_or_append_data_bytes(struct apf_generator *gen, const uint8_t *bytes,
                                      uint32_t total_len, bool count_by_two) {
@@ -810,6 +854,152 @@ int apf_gen_add_jnoneof(struct apf_generator *gen, enum apf_register reg, apf_la
 
 /*
  * -------------------------------------------------------------------------
+ * APFv8 Memory-Slot Branch Instructions (JMBIT, JMEM)
+ * -------------------------------------------------------------------------
+ */
+static int add_jmbit_insn(struct apf_generator *gen, bool jump_if_set, uint8_t slot, uint8_t bit,
+                          apf_label tgt_label) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (!supports_post_v61_opcodes(gen) || slot > JMBIT_MAX_SLOT || bit > MEM_BIT_MAX ||
+        !validate_and_track_target_label(gen, tgt_label)) {
+        return apf_gen_fail(gen);
+    }
+
+    const uint8_t sb = (uint8_t)(((uint32_t)slot << 5) | bit);
+    return apf_gen_add_branch_extra_insn(gen, JMBIT_OPCODE,
+                                         jump_if_set ? APF_REG_R1 : APF_REG_R0,
+                                         false, 0, tgt_label, &sb, 1u);
+}
+
+int apf_gen_add_jmbit(struct apf_generator *gen, uint8_t slot, uint8_t bit, apf_label tgt_label) {
+    return add_jmbit_insn(gen, true, slot, bit, tgt_label);
+}
+
+int apf_gen_add_jnmbit(struct apf_generator *gen, uint8_t slot, uint8_t bit, apf_label tgt_label) {
+    return add_jmbit_insn(gen, false, slot, bit, tgt_label);
+}
+
+static int add_jmem_insn(struct apf_generator *gen, uint8_t op, bool jump_if_true, uint8_t slot,
+                         bool has_imm, uint32_t val, apf_label tgt_label) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (!supports_post_v61_opcodes(gen) || slot >= MEMORY_ITEMS ||
+        !validate_and_track_target_label(gen, tgt_label)) {
+        return apf_gen_fail(gen);
+    }
+
+    uint8_t val_lf = APF_JMEM_VAL_R0;
+    uint8_t val_len = 0;
+    if (has_imm) {
+        if (val <= 0xFFu) {
+            val_lf = APF_JMEM_VAL_U8;
+            val_len = 1u;
+        } else if (val <= 0xFFFFu) {
+            val_lf = APF_JMEM_VAL_BE16;
+            val_len = 2u;
+        } else {
+            val_lf = APF_JMEM_VAL_BE32;
+            val_len = 4u;
+        }
+    }
+
+    uint8_t extra[5];
+    extra[0] = (uint8_t)(((uint32_t)slot << 4) | ((op & 0x03u) << 2) | val_lf);
+    emit_be_uint(extra + 1, val, val_len);
+    return apf_gen_add_branch_extra_insn(gen, JMEM_OPCODE,
+                                         jump_if_true ? APF_REG_R1 : APF_REG_R0,
+                                         false, 0, tgt_label, extra, 1u + (uint32_t)val_len);
+}
+
+int apf_gen_add_jmeq(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_EQ, true, slot, true, val, tgt_label);
+}
+
+int apf_gen_add_jmeq_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_EQ, true, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmne(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_EQ, false, slot, true, val, tgt_label);
+}
+
+int apf_gen_add_jmne_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_EQ, false, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmgt(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_GT, true, slot, true, val, tgt_label);
+}
+
+int apf_gen_add_jmgt_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_GT, true, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmle(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_GT, false, slot, true, val, tgt_label);
+}
+
+int apf_gen_add_jmle_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_GT, false, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmlt(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (val == 0) {
+        return apf_gen_fail(gen);
+    }
+    return apf_gen_add_jmle(gen, slot, val - 1u, tgt_label);
+}
+
+int apf_gen_add_jmlt_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_LT_ALL, true, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmge(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (val == 0) {
+        return apf_gen_fail(gen);
+    }
+    return apf_gen_add_jmgt(gen, slot, val - 1u, tgt_label);
+}
+
+int apf_gen_add_jmge_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_LT_ALL, false, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmany(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_ANY, true, slot, true, val, tgt_label);
+}
+
+int apf_gen_add_jmany_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_ANY, true, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmnone(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_ANY, false, slot, true, val, tgt_label);
+}
+
+int apf_gen_add_jmnone_r0(struct apf_generator *gen, uint8_t slot, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_ANY, false, slot, false, 0, tgt_label);
+}
+
+int apf_gen_add_jmall(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_LT_ALL, true, slot, true, val, tgt_label);
+}
+
+int apf_gen_add_jmnall(struct apf_generator *gen, uint8_t slot, uint32_t val, apf_label tgt_label) {
+    return add_jmem_insn(gen, APF_JMEM_LT_ALL, false, slot, true, val, tgt_label);
+}
+
+/*
+ * -------------------------------------------------------------------------
  * DNS Matching Instructions
  * -------------------------------------------------------------------------
  */
@@ -1005,6 +1195,118 @@ int apf_gen_add_jdnsqeqsafe2(struct apf_generator *gen, apf_label tgt_label, uin
 
 /*
  * -------------------------------------------------------------------------
+ * TLV Matching Instructions (next-nan)
+ * -------------------------------------------------------------------------
+ */
+static bool is_valid_tlv_config(uint8_t config) {
+    if ((config & APF_TLV_CONFIG_RESERVED_MASK) != 0u) {
+        return false;
+    }
+    if ((config & (APF_TLV_CONFIG_LEN_2B | APF_TLV_CONFIG_LEN_LE)) == APF_TLV_CONFIG_LEN_LE) {
+        return false;
+    }
+    return true;
+}
+
+static int add_jtlvmatch_insn(struct apf_generator *gen, enum apf_register reg,
+                              apf_label tgt_label, uint8_t config, uint8_t type) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (!supports_nan_opcodes(gen) || !is_valid_tlv_config(config) ||
+        !validate_and_track_target_label(gen, tgt_label)) {
+        return apf_gen_fail(gen);
+    }
+
+    const uint8_t extra[2] = {config, type};
+    return apf_gen_add_branch_extra_insn(gen, EXT_OPCODE, reg, true, JTLVMATCH_EXT_OPCODE,
+                                         tgt_label, extra, sizeof(extra));
+}
+
+int apf_gen_add_jtlvne(struct apf_generator *gen, apf_label tgt_label,
+                       uint8_t config, uint8_t type) {
+    return add_jtlvmatch_insn(gen, APF_REG_R0, tgt_label, config, type);
+}
+
+int apf_gen_add_jtlveq(struct apf_generator *gen, apf_label tgt_label,
+                       uint8_t config, uint8_t type) {
+    return add_jtlvmatch_insn(gen, APF_REG_R1, tgt_label, config, type);
+}
+
+/*
+ * -------------------------------------------------------------------------
+ * NAN SDA Matching Instructions (next-nan)
+ * -------------------------------------------------------------------------
+ */
+static bool is_valid_sda_config(uint8_t config) {
+    if ((config & APF_SDA_CONFIG_RESERVED_MASK) != 0u) {
+        return false;
+    }
+    if ((config & APF_SDA_CONFIG_ROLE_MASK) > APF_SDA_CONFIG_ROLE_SUBSCRIBE) {
+        return false;
+    }
+    return true;
+}
+
+static int add_jnansdamatch_insn(struct apf_generator *gen, enum apf_register reg,
+                                 apf_label tgt_label, uint8_t config, const uint8_t *srv_id,
+                                 uint8_t local_inst_id, const uint8_t *local_nmi) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    const bool srf_enable = (config & APF_SDA_CONFIG_SRF_ENABLE) != 0u;
+    const uint32_t saved_max_cnt = gen->max_cnt;
+    if (!supports_nan_opcodes(gen) || !srv_id || !is_valid_sda_config(config) ||
+        (srf_enable && !local_nmi) || !validate_and_track_target_label(gen, tgt_label)) {
+        return apf_gen_fail(gen);
+    }
+
+    const uint32_t saved_data_size = gen->insns[0].extra_len;
+    uint8_t nmi_ptr = 0;
+    if (srf_enable) {
+        const int rel_ofs = find_or_append_data_bytes(gen, local_nmi, APF_SDA_NMI_LEN, true);
+        if (rel_ofs < 0) {
+            gen->max_cnt = saved_max_cnt;
+            if (gen->err == APF_GEN_ERR_OUT_OF_MEMORY) {
+                return -1;
+            }
+            return apf_gen_fail_with(gen, APF_GEN_ERR_DATA_OVERFLOW);
+        }
+        nmi_ptr = (uint8_t)(rel_ofs / 2);
+    }
+
+    uint8_t extra[1u + APF_SDA_SRV_ID_LEN + 2u];
+    extra[0] = config;
+    memcpy(extra + 1, srv_id, APF_SDA_SRV_ID_LEN);
+    extra[1u + APF_SDA_SRV_ID_LEN] = local_inst_id;
+    extra[2u + APF_SDA_SRV_ID_LEN] = nmi_ptr;
+
+    if (apf_gen_add_branch_extra_insn(gen, EXT_OPCODE, reg, true, JNANSDAMATCH_EXT_OPCODE,
+                                      tgt_label, extra, sizeof(extra)) < 0) {
+        gen->insns[0].extra_len = saved_data_size;
+        gen->insns[0].imm = saved_data_size;
+        gen->max_cnt = saved_max_cnt;
+        return -1;
+    }
+    return 0;
+}
+
+int apf_gen_add_jnansdane(struct apf_generator *gen, apf_label tgt_label, uint8_t config,
+                          const uint8_t *srv_id, uint8_t local_inst_id,
+                          const uint8_t *local_nmi) {
+    return add_jnansdamatch_insn(gen, APF_REG_R0, tgt_label, config, srv_id,
+                                 local_inst_id, local_nmi);
+}
+
+int apf_gen_add_jnansdaeq(struct apf_generator *gen, apf_label tgt_label, uint8_t config,
+                          const uint8_t *srv_id, uint8_t local_inst_id,
+                          const uint8_t *local_nmi) {
+    return add_jnansdamatch_insn(gen, APF_REG_R1, tgt_label, config, srv_id,
+                                 local_inst_id, local_nmi);
+}
+
+/*
+ * -------------------------------------------------------------------------
  * Arithmetic and Immediate Instructions
  * -------------------------------------------------------------------------
  */
@@ -1107,6 +1409,84 @@ int apf_gen_add_stdw(struct apf_generator *gen, enum apf_register reg, uint16_t 
     return 0;
 }
 
+static int add_mem_alu_insn(struct apf_generator *gen, enum apf_register reg,
+                            uint32_t base_ext_opcode, uint8_t slot) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (!supports_post_v61_opcodes(gen) || !is_valid_reg(reg) || slot >= MEMORY_ITEMS) {
+        return apf_gen_fail(gen);
+    }
+    return apf_gen_add_ext_insn(gen, reg, base_ext_opcode + slot);
+}
+
+int apf_gen_add_add_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, ADD_R_M_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_add_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, ADD_M_R_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_sub_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, SUB_R_M_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_sub_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, SUB_M_R_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_or_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, OR_R_M_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_or_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, OR_M_R_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_andnot_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, ANDNOT_R_M_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_andnot_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, ANDNOT_M_R_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_min_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, MIN_R_M_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_min_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, MIN_M_R_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_max_from_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, MAX_R_M_EXT_OPCODE_BASE, slot);
+}
+
+int apf_gen_add_max_to_mem(struct apf_generator *gen, enum apf_register reg, uint8_t slot) {
+    return add_mem_alu_insn(gen, reg, MAX_M_R_EXT_OPCODE_BASE, slot);
+}
+
+static int add_membit_insn(struct apf_generator *gen, bool is_clear, uint8_t slot, uint8_t bit) {
+    if (!apf_gen_check_mutable(gen)) {
+        return -1;
+    }
+    if (!supports_post_v61_opcodes(gen) || slot >= MEMORY_ITEMS || bit > MEM_BIT_MAX) {
+        return apf_gen_fail(gen);
+    }
+    return apf_gen_add_ext_insn(gen, is_clear ? APF_REG_R1 : APF_REG_R0,
+                                MEMBIT_EXT_OPCODE_BASE + ((uint32_t)slot << 5) + bit);
+}
+
+int apf_gen_add_setbit(struct apf_generator *gen, uint8_t slot, uint8_t bit) {
+    return add_membit_insn(gen, false, slot, bit);
+}
+
+int apf_gen_add_clrbit(struct apf_generator *gen, uint8_t slot, uint8_t bit) {
+    return add_membit_insn(gen, true, slot, bit);
+}
+
 /*
  * -------------------------------------------------------------------------
  * Packet Construction and Transmission Instructions
@@ -1116,9 +1496,11 @@ int apf_gen_add_allocate_r0(struct apf_generator *gen) {
     return apf_gen_add_ext_insn(gen, APF_REG_R0, ALLOCATE_EXT_OPCODE);
 }
 
-int apf_gen_add_allocate_ext(struct apf_generator *gen, uint16_t size) {
+static int add_allocate_ext_insn(struct apf_generator *gen, uint32_t ext_opcode, uint16_t size) {
     if (!apf_gen_check_mutable(gen)) return -1;
-    if (size == 0) return apf_gen_fail(gen);
+    if ((ext_opcode == ALLOCATE_RX_EXT_OPCODE && !supports_post_v61_opcodes(gen)) || size == 0) {
+        return apf_gen_fail(gen);
+    }
     uint8_t *extra = malloc(2);
     if (!extra) return apf_gen_fail_with(gen, APF_GEN_ERR_OUT_OF_MEMORY);
     extra[0] = (uint8_t)((size >> 8) & 0xFF);
@@ -1130,10 +1512,24 @@ int apf_gen_add_allocate_ext(struct apf_generator *gen, uint16_t size) {
         return -1;
     }
     insn->has_imm = true;
-    insn->imm = ALLOCATE_EXT_OPCODE;
+    insn->imm = ext_opcode;
     insn->extra_bytes = extra;
     insn->extra_len = 2;
     return 0;
+}
+
+int apf_gen_add_allocate_ext(struct apf_generator *gen, uint16_t size) {
+    return add_allocate_ext_insn(gen, ALLOCATE_EXT_OPCODE, size);
+}
+
+int apf_gen_add_allocate_rx_r0(struct apf_generator *gen) {
+    if (!apf_gen_check_mutable(gen)) return -1;
+    if (!supports_post_v61_opcodes(gen)) return apf_gen_fail(gen);
+    return apf_gen_add_ext_insn(gen, APF_REG_R0, ALLOCATE_RX_EXT_OPCODE);
+}
+
+int apf_gen_add_allocate_rx(struct apf_generator *gen, uint16_t size) {
+    return add_allocate_ext_insn(gen, ALLOCATE_RX_EXT_OPCODE, size);
 }
 
 int apf_gen_add_allocate(struct apf_generator *gen, uint16_t size) {
@@ -1414,6 +1810,46 @@ int apf_gen_add_edatacopy_r1(struct apf_generator *gen) {
 
 /*
  * -------------------------------------------------------------------------
+ * Timer Instructions (APFv8)
+ * -------------------------------------------------------------------------
+ */
+int apf_gen_add_settimer_r0_r1(struct apf_generator *gen) {
+    if (!apf_gen_check_mutable(gen)) return -1;
+    if (!supports_post_v61_opcodes(gen)) return apf_gen_fail(gen);
+    return apf_gen_add_ext_insn(gen, APF_REG_R0, SETTIMER_EXT_OPCODE);
+}
+
+int apf_gen_add_settimer(struct apf_generator *gen, uint32_t delay_ticks,
+                         uint32_t precision_ticks) {
+    if (!apf_gen_check_mutable(gen)) return -1;
+    if (!supports_post_v61_opcodes(gen) || delay_ticks < (uint32_t)APF_TICKS_PER_SECOND ||
+        delay_ticks > APF_TICKS_PER_DAY || precision_ticks > MAX_TIMER_PRECISION_TICKS) {
+        return apf_gen_fail(gen);
+    }
+
+    const size_t saved_count = gen->count;
+    const bool was_ok = (gen->err == APF_GEN_OK);
+    if (apf_gen_add_li(gen, APF_REG_R0, (int32_t)delay_ticks) < 0 ||
+        apf_gen_add_li(gen, APF_REG_R1, (int32_t)precision_ticks) < 0 ||
+        apf_gen_add_settimer_r0_r1(gen) < 0) {
+        gen->count = saved_count;
+        if (was_ok && gen->err != APF_GEN_OK) {
+            gen->err_insn_index =
+                (saved_count >= PROLOGUE_INSN_COUNT) ? (saved_count - PROLOGUE_INSN_COUNT) : 0;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int apf_gen_add_cleartimer(struct apf_generator *gen) {
+    if (!apf_gen_check_mutable(gen)) return -1;
+    if (!supports_post_v61_opcodes(gen)) return apf_gen_fail(gen);
+    return apf_gen_add_ext_insn(gen, APF_REG_R1, SETTIMER_EXT_OPCODE);
+}
+
+/*
+ * -------------------------------------------------------------------------
  * Terminal Verdict Instructions
  * -------------------------------------------------------------------------
  */
@@ -1661,13 +2097,6 @@ static int resolve_labels(struct apf_generator *gen, bool require_defined,
 
     if (out_total_len) *out_total_len = total_size;
     return 0;
-}
-
-static uint8_t *emit_be_uint(uint8_t *ptr, uint32_t val, uint8_t len) {
-    for (int i = (int)len - 1; i >= 0; i--) {
-        *ptr++ = (uint8_t)((val >> (i * 8)) & 0xFF);
-    }
-    return ptr;
 }
 
 size_t apf_gen_get_insn_count(const struct apf_generator *gen) {
