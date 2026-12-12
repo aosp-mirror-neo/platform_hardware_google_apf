@@ -133,6 +133,13 @@ cc_library_static {
     defaults: ["apf_defaults"],
     device_supported: true,
     host_supported: true,
+    target: {
+        host: {
+            sanitize: {
+                undefined: true,
+            },
+        },
+    },
     srcs: [
         "next/apf_interpreter.c",
     ],
@@ -178,6 +185,13 @@ cc_library_static {
     defaults: ["apf_defaults"],
     device_supported: true,
     host_supported: true,
+    target: {
+        host: {
+            sanitize: {
+                undefined: true,
+            },
+        },
+    },
     export_include_dirs: ["."],
     whole_static_libs: [
         "apfv2",
@@ -201,6 +215,13 @@ cc_library_static {
         "-clang-analyzer-security.VAList",
     ],
     host_supported: true,
+    target: {
+        host: {
+            sanitize: {
+                undefined: true,
+            },
+        },
+    },
     export_include_dirs: ["."],
     srcs: [
         "disassembler.c",
